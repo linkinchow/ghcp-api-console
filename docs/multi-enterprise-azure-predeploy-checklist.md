@@ -41,7 +41,7 @@
 | **出站方式** | 默认新建 NAT Gateway，出口是固定公网 IP。如果流量必须经客户的防火墙（中心辐射网络、强制隧道），用 `userDefinedRouting`，并在防火墙放行新部署指南第 2.2 节列出的 GitHub / Copilot 主机（HTTPS 443） | `GHCP_AKS_OUTBOUND_TYPE`、`GHCP_EXISTING_NAT_GATEWAY_ID` | |
 | 经代理或网关访问 GitHub API | 需要时填写网关地址 | `GHCP_GITHUB_API_BASE_URL` | |
 | DNS | 是否使用自定义 DNS 服务器；hub 中是否已有集中管理的 privatelink 私有 DNS 区域（ACR、Key Vault、MySQL）。已有就要复用，同一区域对同一 VNet 只能链接一次 | `GHCP_EXISTING_PRIVATE_DNS_ZONE_IDS` | |
-| 管理员如何访问 Console 与 SSO | VPN 或 ExpressRoute 的地址池、跳板机或 Bastion 所在网段 | `GHCP_INTERNAL_ALLOWED_CIDRS` | |
+| 管理员从哪里访问 Console 与 SSO | 默认 Console 和 SSO 只有内网地址，并且只放行允许列表中的来源（默认只有本 VNet）。请说明管理员的访问方式：公司网络经 VPN 或 ExpressRoute 直连（提供 VPN 地址池等来源网段），或者经跳板机、Bastion 登录 VNet 内的机器后访问（跳板机在本 VNet 内时不需要额外放行）。配置 GitHub SAML 的企业 Owner 也要用这种方式访问 SSO，完成 “Test SAML configuration” | `GHCP_INTERNAL_ALLOWED_CIDRS` | |
 | AKS API Server 的访问方式 | 私有集群（部署命令要在 VNet 内执行：跳板机、自托管流水线或 VPN），或者公网 API Server 加授权 IP（运维的实际出口 IP） | `GHCP_PRIVATE_CLUSTER`、`GHCP_API_SERVER_AUTHORIZED_IP_RANGES` | |
 | 可用区 | 默认 3 个可用区，磁盘用 ZRS；地域不支持时改为不使用可用区 | `GHCP_AVAILABILITY_ZONES`；第 10 节 | |
 
