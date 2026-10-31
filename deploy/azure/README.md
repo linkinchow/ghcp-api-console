@@ -3,6 +3,7 @@
 本目录把多企业版 `multi-ea1a29e-amd64-r4`（Proxy、SSO、Login、Console 四个服务）部署到 Azure：AKS + Azure Database for MySQL 灵活服务器 + ACR + Key Vault + Log Analytics，可选 Application Gateway WAF_v2 公网入口。应用清单复用 [`deploy/kubernetes/`](../kubernetes/README.md) 的 base 与 overlay，只在其上叠加 `components/azure-aks`，不复制、不修改 base。
 
 - 新部署的业务配置（变量含义、GitHub 侧 SAML / SCIM / 席位、开池、LiteLLM 接入、验收清单）仍以 [多企业版新部署指南](../../docs/multi-enterprise-new-deployment-guide.md) 和 [Kubernetes README](../kubernetes/README.md) 为准，本文只写 Azure 相关部分。
+- 部署前要向客户收集的信息（订阅与治理、网络、LiteLLM、对外暴露、GitHub 企业、规模）见 [部署前信息收集清单](../../docs/multi-enterprise-azure-predeploy-checklist.md)。
 - 公网访问开关的设计与取舍见 [public-access-design.md](public-access-design.md)。
 - 与旧的单企业版 Azure 部署（AKS + PostgreSQL + Redis）的区别：不再使用 PostgreSQL 和 Redis；Proxy 的共享存储是 MySQL；机密在 Key Vault；镜像按 digest 从 Docker Hub 复制，不在部署时构建。
 - 文中所有名称、地址、主机名都是占位值或文档地址段。实际值只放在 azd 环境（`.azure/`，不入库）或客户的私有仓库中。

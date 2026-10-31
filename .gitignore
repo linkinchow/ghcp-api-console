@@ -36,6 +36,7 @@ curl.http
 .claude/*
 !docs/codebase-overview.md
 !docs/models-admin-guide.md
+!docs/multi-enterprise-azure-predeploy-checklist.md
 !docs/multi-enterprise-design.md
 !docs/multi-enterprise-migrate-to-azure.md
 !docs/multi-enterprise-migrate-to-new-environment.md
