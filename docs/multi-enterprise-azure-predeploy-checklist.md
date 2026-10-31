@@ -12,8 +12,8 @@
 
 | # | 问题 | 选项与影响 | 客户填写 |
 | --- | --- | --- | --- |
-| 0.1 | **账号池使用的 GitHub 企业，是否专门用于账号池？** | EMU 企业只能配置一个身份提供方。账号池的 SSO 就是这个企业的身份提供方。如果企业已经接入 Entra ID、Okta 等，就要为账号池另开一个 EMU 企业 | |
-| 0.2 | **企业在 github.com 还是 GHE.com（数据驻留）？**（定后不能改） | 决定全部 GitHub 地址、SAML 与 SCIM 地址（新部署指南第 2.3 节）。`GHCP_GITHUB_HOSTING` | |
+| 0.1 | **要接入几个 GitHub 企业？每个企业在 github.com 还是 GHE.com（数据驻留）？** | 一套部署可以管理多个企业，**github.com 和 GHE.com 的企业可以混用**，每个企业单独配置（第 5 节每个企业填一份）。第一个企业是 `default`，用 azd 环境变量配置（`GHCP_GITHUB_HOSTING` 等）；其余企业写在 registry 中，部署后也可以随时添加（部署指南第 8.6 节）。每个企业的托管方式和 slug 有数据后都不能改 | |
+| 0.2 | **每个企业是否专门用于账号池？** | EMU 企业只能配置一个身份提供方，账号池的 SSO 就是该企业的身份提供方。某个企业已经接入 Entra ID、Okta 等时，要为账号池另开一个 EMU 企业 | |
 | 0.3 | **LiteLLM 部署在哪里？** | 决定 Proxy 的暴露方式（第 3 节）：同一个 AKS → 只在集群内；同一 VNet 或对等 VNet → 内部负载均衡；其他位置（经公网）→ App Gateway 公网入口加来源白名单（不推荐，第 4 节） | |
 
 ## 1. Azure 订阅与治理
@@ -65,23 +65,25 @@
 | Proxy 对外时的客户端证书（mTLS） | 建议提供签发 LiteLLM 客户端证书的 CA（公开证书）。仓库只验证了证书格式，没有用真实客户端做端到端验证 | `proxyClientCaCertificate` | |
 | LiteLLM 对外 | LiteLLM 的内部负载均衡地址、端口、健康检查路径；该 Service 要设置 15 分钟空闲超时注解 | `litellmBackend` | |
 
-## 5. GitHub 企业
+## 5. GitHub 企业（每个企业填一份）
 
-GitHub 侧的操作步骤（含截图）见 [配置手册](../guidance/guidance.md)。
+GitHub 侧的操作步骤（含截图）见 [配置手册](../guidance/guidance.md)。“参数”列中，`GHCP_*` 是第一个企业（`default`）的 azd 环境变量；其他企业对应 registry 中的同名字段和 Key Vault 机密 `ghcp-ent-<企业 ID>-*`（[registry 配置参考](multi-enterprise-registry.md)，部署指南第 8.6 节）。
 
 | 项目 | 说明 | 参数 / 文档 | 客户填写 |
 | --- | --- | --- | --- |
-| 企业 slug（定后不能改） | `https://github.com/enterprises/<slug>` 中的 slug | `GHCP_ENTERPRISE_SLUG` | |
-| github.com：企业 shortcode（定后不能改） | EMU 用户名的后缀（`<handle>_<shortcode>`） | `GHCP_ENTERPRISE_SHORTCODE` | |
-| GHE.com：子域（定后不能改） | `<子域>.ghe.com` | `GHCP_GHE_SUBDOMAIN` | |
+| 企业 ID（`default` 之外的企业） | 部署内部用的标识：以小写字母开头，由小写字母、数字和连字符组成，2–32 个字符，例如 `contoso`。定后不能改 | registry `id` | |
+| 托管方式（定后不能改） | github.com 或 GHE.com | `GHCP_GITHUB_HOSTING`；registry `github.baseUrl` | |
+| 企业 slug（定后不能改） | `https://github.com/enterprises/<slug>` 中的 slug | `GHCP_ENTERPRISE_SLUG`；registry `github.slug` | |
+| github.com：企业 shortcode（定后不能改） | EMU 用户名的后缀（`<handle>_<shortcode>`） | `GHCP_ENTERPRISE_SHORTCODE`；registry `github.shortcode` | |
+| GHE.com：子域（定后不能改） | `<子域>.ghe.com` | `GHCP_GHE_SUBDOMAIN`；registry `github.baseUrl` | |
 | 企业 Owner 配合 | 服务部署后，由企业 Owner 在 GitHub 上填写 SAML 设置（Sign on URL、Issuer、证书）。**保存前 GitHub 要求在配置人自己的浏览器里通过 “Test SAML configuration”**，所以这台浏览器必须能访问 SSO 地址（内网 SSO 时，要在 VPN 或跳板机上操作） | 新部署指南第 6 节 | |
 | SCIM token | setup user 的 PAT（`scim:enterprise`）。部署时由客户写入 Key Vault | 新部署指南第 2.3 节 | |
 | Copilot 席位 PAT | 能管理企业 Copilot 席位、读取 billing usage（例如 `manage_billing:copilot`）。部署时写入 Key Vault | 同上 | |
-| SAML 签名证书与私钥 | 客户自己维护，或者部署时生成 | 同上 | |
-| Copilot 开通与席位预算 | 账号池中每个账号（包括空闲的）都占一个席位。请给出可用的席位上限 | 第 6 节的 cap | |
+| SAML 签名证书与私钥 | 客户自己维护，或者部署时生成。**每个企业要用各自独立的证书** | 同上；部署指南第 8.6 节 | |
+| Copilot 开通与席位预算 | 账号池中每个账号（包括空闲的）都占一个席位。请给出这个企业可用的席位上限，即该企业的 cap | 管理员手册任务 5 | |
 | **模型策略** | 企业 Copilot 策略中要启用调用方使用的模型（例如 Claude 系列）。预热模型也必须在允许范围内，否则开户时的凭据验证会失败 | `GHCP_POOL_WARMUP_MODEL`（写入配置指纹，定后不能改） | |
 | **企业 IP 白名单** | 如果企业启用了 IP allow list，要把部署的出口 IP（NAT 或防火墙的出口）加进去 | — | |
-| 池账号邮箱域名（定后不能改） | 池账号的 SCIM 邮箱域名，例如 `pool.<客户域名>` | `GHCP_POOL_ACCOUNT_EMAIL_DOMAIN` | |
+| 池账号邮箱域名（定后不能改） | 池账号的 SCIM 邮箱域名，例如 `pool.<客户域名>`。各企业之间不能重复 | `GHCP_POOL_ACCOUNT_EMAIL_DOMAIN`；registry `pool.accountDomain` | |
 | GHE.com 的 OAuth client | 默认使用内置的 client ID；它能否用于 `*.ghe.com` 还没有在真实环境中确认，GHE.com 客户请先在预发布环境验证 | 新部署指南第 2.3 节 | |
 | Models 页管理员（可选） | Console Models 页使用的企业管理员账号 | [Models 使用指南](models-admin-guide.md) | |
 
@@ -107,11 +109,11 @@ GitHub 侧的操作步骤（含截图）见 [配置手册](../guidance/guidance.
 
 ## 8. 部署前确认
 
-- [ ] 第 0 节三件事已确定。
+- [ ] 第 0 节三件事已确定：企业数量与各自的托管方式、各企业是否专用、LiteLLM 位置。
 - [ ] 订阅、地域、权限、配额、Azure Policy 已确认（第 1 节）。
 - [ ] 网段已分配且不重叠；出站方式已确定，防火墙已放行 GitHub / Copilot 主机（第 2 节）。
 - [ ] LiteLLM 的接入方式和负责人已确定（第 3 节）。
 - [ ] 需要对外时：域名、证书、白名单、DNS 负责人已确定（第 4 节）。
-- [ ] GitHub 企业：slug / shortcode 或子域、Owner 配合时间、SCIM token、席位 PAT、席位预算、模型策略、IP 白名单已确认（第 5 节）。
+- [ ] 每个 GitHub 企业：企业 ID、托管方式、slug / shortcode 或子域、Owner 配合时间、SCIM token、席位 PAT、SAML 证书、席位预算、模型策略、IP 白名单已确认（第 5 节）。
 - [ ] 调用方数量、cap、Proxy 副本数、MySQL 规格已确定（第 6 节）。
-- [ ] 标“定后不能改”的值都已确认：GitHub 托管方式、slug、shortcode 或子域、池账号邮箱域名、预热模型、Pod 与 Service 网段。
+- [ ] 标“定后不能改”的值都已确认：每个企业的 ID、托管方式、slug、shortcode 或子域、池账号邮箱域名；预热模型；Pod 与 Service 网段。
