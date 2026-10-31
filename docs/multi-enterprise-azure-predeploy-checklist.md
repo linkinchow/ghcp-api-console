@@ -60,7 +60,7 @@
 
 | 项目 | 说明 | 参数 / 文档 | 客户填写 |
 | --- | --- | --- | --- |
-| 哪些入口要对外 | Console、SSO、LiteLLM（推荐的可开放入口），Proxy（不推荐：持有 `API_KEY` 的人可以冒用任意调用方身份）。SSO 通常不需要对外 | `GHCP_PUBLIC_ACCESS` | |
+| 哪些入口要对外 | 常见的只有两种：**Console**（管理员不经 VPN 或跳板机、直接从公网管理时）；**Proxy**（LiteLLM 不在同一 VNet、只能经公网调用时；不推荐，持有 `API_KEY` 的人可以冒用任意调用方身份，必须加白名单）。另外两个很少需要：**LiteLLM**（客户自己的 LiteLLM 和 GHCP 部署在一起、用户从公网访问时）；**SSO**（只有在有人必须从公网、不经 VPN 用这个 SSO 登录 GitHub 企业时，例如没有 VPN 的外部管理员）。**Login 永远不需要对外** | `GHCP_PUBLIC_ACCESS` | |
 | 每个入口的域名 | 例如 `console.<客户域名>`。公网 DNS 记录由客户创建，指向部署输出的 `APPGW_PUBLIC_IP` | `hostNames` | |
 | TLS 证书 | 不带密码的 PFX，或者已经在 Key Vault 中的证书；可以是通配符证书。部署时写入 Key Vault | `certificateNames`；第 5.2 节 | |
 | 来源白名单 | 管理员出口、LiteLLM 出口等。Console 只能用白名单 | `allowedSourceCidrs`、`litellmAllowedSourceCidrs`、`proxyAllowedSourceCidrs` | |
