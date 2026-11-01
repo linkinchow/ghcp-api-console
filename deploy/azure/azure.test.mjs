@@ -379,7 +379,17 @@ test('renderer: internal-only github.com environment renders and fills every Azu
     const bootstrapEgress = named(bootstrap, 'NetworkPolicy', 'ghcp-azure-mysql-bootstrap').spec;
     assert.equal(job.spec.template.metadata.labels['app.kubernetes.io/name'], 'ghcp-mysql-bootstrap');
     assert.deepEqual(bootstrapEgress.podSelector.matchLabels, { 'app.kubernetes.io/name': 'ghcp-mysql-bootstrap' });
-    assert.deepEqual(bootstrapEgress.egress, [{ to: [{ ipBlock: { cidr: '10.40.4.0/26' } }], ports: [{ protocol: 'TCP', port: 3306 }] }]);
+    // DNS too: on the first postprovision the app's ghcp-allow-dns does not exist yet.
+    assert.deepEqual(bootstrapEgress.egress, [
+      {
+        to: [{
+          namespaceSelector: { matchLabels: { 'kubernetes.io/metadata.name': 'kube-system' } },
+          podSelector: { matchLabels: { 'k8s-app': 'kube-dns' } },
+        }],
+        ports: [{ protocol: 'UDP', port: 53 }, { protocol: 'TCP', port: 53 }],
+      },
+      { to: [{ ipBlock: { cidr: '10.40.4.0/26' } }], ports: [{ protocol: 'TCP', port: 3306 }] },
+    ]);
     assert.ok(bootstrap.every((o) => o.kind === 'StorageClass' || o.metadata.namespace === 'ghcp'));
   } finally {
     rmSync(outDir, { recursive: true, force: true });
