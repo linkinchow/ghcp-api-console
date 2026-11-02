@@ -568,6 +568,8 @@ export function renderOverlay(env, outDir, options = {}) {
   if (enableNetworkPolicy) {
     // The Job carries app.kubernetes.io/part-of=ghcp, so once the app is deployed the namespace's default deny
     // also blocks it; without this, every later postprovision (new enterprise, public access) times out on MySQL.
+    // DNS is listed here too: on the first postprovision the app (and its ghcp-allow-dns) is not deployed yet,
+    // and this policy alone would leave the Job unable to resolve the MySQL host.
     bootstrap.resources.push('network-policy.yaml');
     files['mysql-bootstrap/kustomization.yaml'] = header + json(bootstrap);
     files['mysql-bootstrap/network-policy.yaml'] = header + json({
@@ -577,7 +579,16 @@ export function renderOverlay(env, outDir, options = {}) {
       spec: {
         podSelector: { matchLabels: { 'app.kubernetes.io/name': 'ghcp-mysql-bootstrap' } },
         policyTypes: ['Egress'],
-        egress: [{ to: [{ ipBlock: { cidr: peSubnet } }], ports: [{ protocol: 'TCP', port: 3306 }] }],
+        egress: [
+          {
+            to: [{
+              namespaceSelector: { matchLabels: { 'kubernetes.io/metadata.name': 'kube-system' } },
+              podSelector: { matchLabels: { 'k8s-app': 'kube-dns' } },
+            }],
+            ports: [{ protocol: 'UDP', port: 53 }, { protocol: 'TCP', port: 53 }],
+          },
+          { to: [{ ipBlock: { cidr: peSubnet } }], ports: [{ protocol: 'TCP', port: 3306 }] },
+        ],
       },
     });
   }
