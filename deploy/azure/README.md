@@ -300,6 +300,7 @@ SSO 的 Pod 在 `ghcp-scim-token` 等机密写入之前停在 `ContainerCreating
 4. **LiteLLM 接入**（新部署指南第 8 节），`GHCP_POOL_API_BASE` 与 `GHCP_POOL_API_BASES`：
    - LiteLLM 在同一个 AKS 集群：`http://ghcp-proxy.ghcp.svc.cluster.local:3000`；设置 `GHCP_LITELLM_NAMESPACE`（及 `GHCP_LITELLM_POD_LABEL`）后重新部署，NetworkPolicy 只放行它；
    - LiteLLM 在同一 VNet / 对等 VNet 的另一个集群：`GHCP_PROXY_ILB=true`、`GHCP_PROXY_ILB_ALLOWED_CIDRS=<LiteLLM 节点子网>`，地址 `http://<Proxy 内部负载均衡 IP>:3000`；
+   - LiteLLM 在本地机房或其他云（经 VPN / ExpressRoute / Private Link 互联）：Azure 侧同上，来源网段与互联要求见 [internal-access-design.md](internal-access-design.md)；
    - `GHCP_PROXY_API_KEY` 为 Key Vault 中的 `ghcp-proxy-api-key`（在 VNet 内读取，或由 LiteLLM 的 Key Vault 集成引用）。
 5. **出口 IP**：把 `NAT_EGRESS_IP` 加入 GitHub 企业的 IP 允许列表（如启用）。
 6. **机密轮换**：用 `Set-GhcpSecret.ps1` 写入新值；CSI 驱动 2 分钟内更新挂载文件与同步的 Secret，但环境变量在 Pod 重启后才变化：
@@ -313,7 +314,7 @@ SSO 的 Pod 在 `ghcp-scim-token` 等机密写入之前停在 `ContainerCreating
 
 ## 7. 公网访问开关
 
-默认仅内网。打开后创建 Application Gateway WAF_v2（公网 IP + 私网前端）、每个端点的 WAF 策略和 HTTPS 监听器；后端是内部负载均衡 IP，后端服务始终没有公网地址。详细设计见 [public-access-design.md](public-access-design.md)。
+默认仅内网。打开后创建 Application Gateway WAF_v2（公网 IP + 私网前端）、每个端点的 WAF 策略和 HTTPS 监听器；后端是内部负载均衡 IP，后端服务始终没有公网地址。详细设计见 [public-access-design.md](public-access-design.md)；不开公网时的完整方案（LiteLLM 接入、出站、管理端访问、SSO 地址、明文链路）见 [internal-access-design.md](internal-access-design.md)。
 
 ```bash
 # 先把证书写入 Key Vault（第 5.2 节），再：
