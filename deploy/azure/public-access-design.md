@@ -91,7 +91,7 @@ X-User-Identity: sha256:<鉴权确认的64位小写hex hash>
 
 按优先顺序：
 
-1. **私网互联**：Private Link（Proxy 内部负载均衡 + Private Link Service，需另行配置）、VNet 对等或 VPN / ExpressRoute。LiteLLM 经 `components/azure-proxy-ilb` 的内部负载均衡访问 Proxy，来源只放行 LiteLLM 节点子网（`GHCP_PROXY_ILB=true`、`GHCP_PROXY_ILB_ALLOWED_CIDRS`）。
+1. **私网互联**：Private Link（Proxy 内部负载均衡 + Private Link Service，需另行配置）、VNet 对等或 VPN / ExpressRoute。LiteLLM 经 `components/azure-proxy-ilb` 的内部负载均衡访问 Proxy，来源只放行 LiteLLM 节点子网（`GHCP_PROXY_ILB=true`、`GHCP_PROXY_ILB_ALLOWED_CIDRS`）。各种互联方式的来源网段、超时与明文链路的要求见 [internal-access-design.md](internal-access-design.md)。
 2. **只能走公网时**，打开 `publicAccess.proxy`，模板同时强制 / 提供以下控制：
    - **来源允许列表**：`proxyAllowedSourceCidrs` 必填，只填 LiteLLM 的出口 IP（preprovision 对宽于 `/28` 的网段给出警告），VNet 之外的其他来源一律拦截；没有“任意来源”选项（为空时 WAF 只放行 VNet，相当于不对外）。
    - **路径允许列表**：只放行公开的推理路径 `/v1/messages`（含 `/v1/messages/count_tokens`）、`/chat/completions`、`/responses`、`/v1/models`，其余（`/api/*`、`/internal/*`、`/healthz`、`/readyz` 等）全部拦截，`/api`、`/internal` 另有一条显式拦截规则。
