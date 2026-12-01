@@ -48,19 +48,19 @@ param proxyReplicas int = 2
 @description('应用所在的 Kubernetes namespace。与 Workload Identity 的联合凭据 subject 绑定，部署后不要更改。')
 param kubernetesNamespace string = 'ghcp'
 
-@description('Proxy 错误诊断的共享存储（Azure Files SMB + 私有终结点）。默认 false：诊断在每个 Pod 自己的 emptyDir，多副本时 Console 只看到响应它的那个 Pod 的诊断。打开后所有副本挂载同一个共享（README 第 10.1 节）。是否收集诊断由 GHCP_PROXY_ERROR_DIAGNOSTICS 单独决定。')
+@description('Proxy 错误诊断的共享存储（Azure Files NFS 4.1 + 私有终结点）。默认 false：诊断在每个 Pod 自己的 emptyDir，多副本时 Console 只看到响应它的那个 Pod 的诊断。打开后所有副本挂载同一个共享（README 第 10.1 节）。是否收集诊断由 GHCP_PROXY_ERROR_DIAGNOSTICS 单独决定。')
 param proxySharedDiagnostics bool = false
 
-@description('诊断共享的配额（GiB）。Standard 共享按实际用量计费，配额只是上限；每个 Pod 最多写 PROXY_ERROR_DIAGNOSTICS_MAX_FILES × PROXY_ERROR_DIAGNOSTICS_MAX_FILE_MB（默认 5 × 50 MiB）。')
-@minValue(1)
+@description('诊断共享的预置容量（GiB）。SSD Provisioned v2 按预置容量计费，最小 32；每个 Pod 最多写 PROXY_ERROR_DIAGNOSTICS_MAX_FILES × PROXY_ERROR_DIAGNOSTICS_MAX_FILE_MB（默认 5 × 50 MiB）。')
+@minValue(32)
 @maxValue(1024)
-param proxyDiagnosticsShareQuotaGiB int = 5
+param proxyDiagnosticsShareQuotaGiB int = 32
 
-@description('诊断存储账户的 SKU；空 = 有可用区时 Standard_ZRS，否则 Standard_LRS。')
+@description('诊断存储账户的 SKU（SSD Provisioned v2，NFS 只在 SSD 上提供）；空 = 有可用区时 PremiumV2_ZRS，否则 PremiumV2_LRS。')
 @allowed([
   ''
-  'Standard_ZRS'
-  'Standard_LRS'
+  'PremiumV2_ZRS'
+  'PremiumV2_LRS'
 ])
 param diagnosticsStorageSkuName string = ''
 
@@ -320,7 +320,7 @@ var byoVnet = !empty(existingVnetName)
 var byoAks = !empty(existingAksClusterName)
 var zonal = !empty(availabilityZones)
 var effectiveDiskSku = !empty(diskSkuName) ? diskSkuName : (zonal ? 'Premium_ZRS' : 'Premium_LRS')
-var effectiveDiagnosticsStorageSku = !empty(diagnosticsStorageSkuName) ? diagnosticsStorageSkuName : (zonal ? 'Standard_ZRS' : 'Standard_LRS')
+var effectiveDiagnosticsStorageSku = !empty(diagnosticsStorageSkuName) ? diagnosticsStorageSkuName : (zonal ? 'PremiumV2_ZRS' : 'PremiumV2_LRS')
 var diagnosticsShareName = 'ghcp-proxy-diagnostics'
 
 var pa = publicAccess
@@ -623,7 +623,7 @@ module mysqlAdminSecret 'modules/key-vault-secret.bicep' = if (!empty(mysqlAdmin
   }
 }
 
-// Proxy 错误诊断的共享存储（可选）。账户名与密钥由模块经 ARM 写入 Key Vault。
+// Proxy 错误诊断的共享存储（可选）：NFS 共享，不使用账户密钥。
 module diagnosticsStorage 'modules/diagnostics-storage.bicep' = if (proxySharedDiagnostics) {
   name: 'ghcp-diagnostics-storage'
   scope: rg
@@ -635,7 +635,6 @@ module diagnosticsStorage 'modules/diagnostics-storage.bicep' = if (proxySharedD
     shareQuotaGiB: proxyDiagnosticsShareQuotaGiB
     privateEndpointSubnetId: network.outputs.peSubnetId
     privateDnsZoneId: dnsZoneIds.file
-    keyVaultName: keyVault.outputs.name
     tags: tags
   }
 }

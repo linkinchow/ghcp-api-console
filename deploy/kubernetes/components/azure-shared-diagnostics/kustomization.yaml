@@ -1,4 +1,4 @@
-# AKS（Azure）可选组件：Proxy 错误诊断放到所有副本共享的 Azure Files（SMB）目录。
+# AKS（Azure）可选组件：Proxy 错误诊断放到所有副本共享的 Azure Files NFS 4.1 目录。
 # 必须列在 components/azure-aks 之后（azure-aks 给全部 PVC 打 Azure Disk 补丁并断言 ReadWriteOnce，本组件的 RWX PVC 不在其列）。
 #
 # 不启用时（默认）诊断写在每个 Pod 自己的 emptyDir：多副本时 Console 每次请求落到一个 Pod，只看到那个 Pod 的诊断。
@@ -8,8 +8,8 @@
 #   列表与详情读取全部子目录，Clear 写共享的截止时间（任何副本处理 Clear 都对所有副本生效）；
 # - 是否收集诊断仍由 PROXY_ERROR_DIAGNOSTICS_ENABLED 决定（base 默认 false），本组件不改它。
 #
-# 存储（存储账户、共享、私有终结点、Key Vault 中的账户名与密钥）由 deploy/azure 的 Bicep 创建
-# （GHCP_PROXY_SHARED_DIAGNOSTICS=true），选型与限制见 deploy/azure/README.md 第 10.1 节。
+# 存储（SSD 存储账户、NFS 共享、私有终结点）由 deploy/azure 的 Bicep 创建（GHCP_PROXY_SHARED_DIAGNOSTICS=true），
+# 选型与限制见 deploy/azure/README.md 第 10.1 节。NFS 不用账户密钥，所以没有 Secret / SecretProviderClass。
 # REPLACE_* 由 deploy/azure/scripts/render-overlay.mjs 替换；手工使用时自行替换。
 apiVersion: kustomize.config.k8s.io/v1alpha1
 kind: Component

@@ -231,13 +231,17 @@ test('Proxy data emptyDir: 1Gi on AKS (the base 256Mi barely exceeds the 250 MiB
   assert.match(base, /- name: data\r?\n\s+emptyDir:\r?\n\s+sizeLimit: 256Mi/, 'the base itself is unchanged');
 });
 
-test('shared diagnostics component: RWX Azure Files PV/PVC, Proxy mounts it at the diagnostics directory', () => {
+test('shared diagnostics component: RWX Azure Files NFS PV/PVC, Proxy mounts it at the diagnostics directory', () => {
   const { objects } = rendered('azure-aks-shared-diagnostics');
   const pv = named(objects, 'PersistentVolume', 'ghcp-proxy-diagnostics');
   assert.deepEqual(pv.spec.accessModes, ['ReadWriteMany']);
   assert.equal(pv.spec.persistentVolumeReclaimPolicy, 'Retain');
   assert.equal(pv.spec.csi.driver, 'file.csi.azure.com');
   assert.match(pv.spec.csi.volumeHandle, /^REPLACE_RESOURCE_GROUP#REPLACE_DIAGNOSTICS_STORAGE_ACCOUNT#/);
+  assert.equal(pv.spec.csi.volumeAttributes.protocol, 'nfs');
+  assert.equal(pv.spec.csi.volumeAttributes.encryptInTransit, 'true');
+  assert.equal(pv.spec.csi.nodeStageSecretRef, undefined);
+  assert.equal(byKind(objects, 'SecretProviderClass').length, 4, 'no Key Vault class for the share');
   assert.equal(pv.spec.claimRef.namespace, 'REPLACE_NAMESPACE', 'cluster-scoped: kustomize does not rewrite it, the renderer does');
   const claims = byKind(objects, 'PersistentVolumeClaim');
   const shared = claims.find((c) => c.metadata.name === 'ghcp-proxy-diagnostics');

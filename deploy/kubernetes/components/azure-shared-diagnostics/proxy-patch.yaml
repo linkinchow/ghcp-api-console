@@ -6,12 +6,6 @@ metadata:
 spec:
   template:
     spec:
-      initContainers:
-        - name: require-approved-config
-          volumeMounts:
-            - name: diagnostics-storage-key
-              mountPath: /mnt/diagnostics-storage-key
-              readOnly: true
       containers:
         - name: proxy
           env:
@@ -29,9 +23,3 @@ spec:
         - name: diagnostics
           persistentVolumeClaim:
             claimName: ghcp-proxy-diagnostics
-        - name: diagnostics-storage-key
-          csi:
-            driver: secrets-store.csi.k8s.io
-            readOnly: true
-            volumeAttributes:
-              secretProviderClass: ghcp-proxy-diagnostics-kv

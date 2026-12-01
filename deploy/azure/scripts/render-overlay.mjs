@@ -429,7 +429,7 @@ export function renderOverlay(env, outDir, options = {}) {
     const account = env.GHCP_DIAGNOSTICS_STORAGE_ACCOUNT || '';
     const share = env.GHCP_DIAGNOSTICS_SHARE_NAME || '';
     const quota = Number(env.GHCP_DIAGNOSTICS_SHARE_QUOTA_GIB || 0);
-    if (!account || !share || !(quota >= 1)) {
+    if (!account || !share || !(quota >= 32)) {
       problems.errors.push('GHCP_PROXY_SHARED_DIAGNOSTICS=true but the storage outputs (GHCP_DIAGNOSTICS_STORAGE_ACCOUNT, GHCP_DIAGNOSTICS_SHARE_NAME, GHCP_DIAGNOSTICS_SHARE_QUOTA_GIB) are missing: run azd provision first');
     } else if (!/^[a-z0-9]{3,24}$/.test(account) || !/^[a-z0-9](?!.*--)[a-z0-9-]{1,61}[a-z0-9]$/.test(share)) {
       problems.errors.push(`unexpected diagnostics storage account / share name: ${account} / ${share}`);
@@ -440,7 +440,7 @@ export function renderOverlay(env, outDir, options = {}) {
       problems.warnings.push('GHCP_PROXY_SHARED_DIAGNOSTICS=true but GHCP_PROXY_ERROR_DIAGNOSTICS is not true: the share is mounted but nothing is collected');
     }
     // 每次滚动更新换新 Pod 名，旧实例的子目录留在共享里（Clear 只隐藏，不删除）：至少容纳两代副本。
-    if (quota >= 1 && Number.isFinite(perInstanceMiB) && quota * 1024 < perInstanceMiB * replicas * 2) {
+    if (quota >= 32 && Number.isFinite(perInstanceMiB) && quota * 1024 < perInstanceMiB * replicas * 2) {
       problems.warnings.push(`GHCP_PROXY_DIAGNOSTICS_SHARE_GB=${quota} is below 2 × ${replicas} replicas × ${perInstanceMiB} MiB: old pods' directories can fill the share (README section 10.1)`);
     }
   } else if (diagnosticsEnabled && replicas >= 2) {
@@ -527,7 +527,6 @@ export function renderOverlay(env, outDir, options = {}) {
     metadata: { name: 'ghcp-proxy' },
     spec: { template: { spec: { volumes: [{ name: 'data', emptyDir: { sizeLimit: dataSizeLimit } }] } } },
   });
-  if (diagnosticsStorage) patches.push(spcPatch('ghcp-proxy-diagnostics-kv'));
   // registry 以 ConfigMap 只读挂载到 Proxy、SSO、Login（kustomize 生成带内容哈希的名字：registry 变化即滚动重启三者）；
   // 每个企业的机密按读取方挂载：SSO 只拿 sso.*，Proxy 只拿 modelsAdmin.copilotToken，Login 不拿任何机密。
   const enterpriseClasses = { proxy: [], sso: [] };
@@ -617,8 +616,9 @@ export function renderOverlay(env, outDir, options = {}) {
         { op: 'replace', path: '/metadata/name', value: volume },
         { op: 'replace', path: '/spec/capacity/storage', value: `${quota}Gi` },
         { op: 'replace', path: '/spec/claimRef/namespace', value: namespace },
-        { op: 'replace', path: '/spec/csi/nodeStageSecretRef/namespace', value: namespace },
         { op: 'replace', path: '/spec/csi/volumeHandle', value: `${resourceGroup}#${account}#${share}` },
+        { op: 'replace', path: '/spec/csi/volumeAttributes/resourceGroup', value: resourceGroup },
+        { op: 'replace', path: '/spec/csi/volumeAttributes/storageAccount', value: account },
         { op: 'replace', path: '/spec/csi/volumeAttributes/shareName', value: share },
       ]),
     });
