@@ -551,7 +551,7 @@ test('renderer: shared diagnostics mount one NFS share in every Proxy pod, with 
       encryptInTransit: 'true', mountPermissions: '0770', fsGroupChangePolicy: 'OnRootMismatch',
     });
     assert.equal(pv.spec.csi.nodeStageSecretRef, undefined, 'NFS mounts need no account key');
-    assert.deepEqual(pv.spec.mountOptions, ['noresvport', 'actimeo=1', 'soft', 'timeo=50', 'retrans=1'], 'soft: a lost share must not hang requests');
+    assert.deepEqual(pv.spec.mountOptions, ['noresvport', 'actimeo=1'], 'driver default (hard): soft does not help through the TLS tunnel');
     const pvc = named(objects, 'PersistentVolumeClaim', 'ghcp-proxy-diagnostics');
     assert.deepEqual([pvc.spec.volumeName, pvc.spec.storageClassName, pvc.spec.accessModes[0]], ['ghcp-proxy-diagnostics-ghcp', '', 'ReadWriteMany']);
     for (const claim of objects.filter((o) => o.kind === 'PersistentVolumeClaim' && o !== pvc)) {

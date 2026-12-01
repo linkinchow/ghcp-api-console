@@ -9,8 +9,9 @@
 # - 属主：驱动挂载后把挂载点的属组改为 Pod 的 fsGroup（Proxy 为 1000，fsGroupChangePolicy: OnRootMismatch），
 #   权限 0770；Proxy 以 1000:1000 运行，新建的目录和文件属于 1000:1000。
 # - actimeo=1：别的副本新写的诊断与 Clear 截止时间最多约 1 秒后可见（诊断量很小，属性请求的开销可以忽略）。
-# - soft,timeo=50,retrans=1：Proxy 在请求路径上等待诊断写入完成；默认的 hard 挂载在存储不可达时会让上游出错的请求
-#   一直挂住。soft 让 I/O 约 15 秒内返回错误（Proxy 只记日志，照常响应），代价是该条诊断可能写不全。
+# - 使用驱动默认的 hard 挂载。Proxy 在请求路径上等待诊断写入完成，所以共享不可达时上游出错的请求会挂住，
+#   共享恢复后自动完成（成功的请求不写诊断，不受影响）。实测 soft 在 TLS 隧道下不生效，不加密时也要约 300 秒才放弃，
+#   所以不用 soft（deploy/azure/README.md 第 10.1 节）。
 apiVersion: v1
 kind: PersistentVolume
 metadata:
@@ -33,9 +34,6 @@ spec:
   mountOptions:
     - noresvport
     - actimeo=1
-    - soft
-    - timeo=50
-    - retrans=1
   csi:
     driver: file.csi.azure.com
     # 集群内唯一：<资源组>#<存储账户>#<共享>。

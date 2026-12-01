@@ -591,7 +591,7 @@ az aks update --resource-group <rg> --name <集群> --enable-secret-rotation --s
 
 - 传输加密：PV 设 `encryptInTransit: "true"`，节点上的 CSI 驱动经 AzNFS（stunnel）建立 TLS 隧道，挂载源显示为 `127.0.0.1:/<账户>/<共享>`。存储账户要求 NFS 传输加密，不加密的挂载会被拒绝。HTTPS-only 保持开启。
 - 属主：共享为 `NoRootSquash`，驱动挂载后以 root 把挂载点改为 Pod 的 fsGroup（Proxy 为 1000）和 `mountPermissions: "0770"`（实测 `root:1000 2770`）。Proxy 以 `1000:1000` 运行，新建的目录和文件属于 `1000:1000`。只有 Proxy Pod 挂载这个共享。
-- `soft,timeo=50,retrans=1`：Proxy 在请求路径上等待诊断写入完成。NFS 默认的 `hard` 挂载在存储不可达时会让上游出错的请求一直挂住；`soft` 让 I/O 约 15 秒内返回错误（Proxy 只记日志，照常响应），代价是该条诊断可能写不全。
+- 使用驱动默认的 `hard` 挂载，不用 `soft`。实测（见下面“共享不可达时”）`soft` 在 TLS 隧道下不生效；不加密时也要约 300 秒才放弃，还需要关闭传输加密。
 - `actimeo=1`：别的副本新写的诊断与 Clear 最多约 1 秒后可见。
 - Proxy 只用到追加写、`stat`、读、按序号重命名轮换，以及“写临时文件再 rename 覆盖”的截止时间文件，不用文件锁和硬链接。共享模式下每个 Pod 只改自己的子目录，跨 Pod 的写入只有截止时间文件。
 
@@ -599,6 +599,26 @@ az aks update --resource-group <rg> --name <集群> --enable-secret-rotation --s
 
 - 挂载由节点上的 Azure Files CSI 驱动发起（主机网络，NFS TCP 2049 到私有终结点），不是 Pod 流量，所以 NetworkPolicy 不需要为 Proxy 放行。私有终结点子网的 NSG（本模板新建时没有规则）需要允许 AKS 子网访问。
 - 节点必须能解析 `<账户>.file.core.windows.net` 到私有 IP：VNet 使用自定义 DNS 时，像 MySQL / Key Vault 一样配置对 `privatelink.file.core.windows.net` 的转发。
+
+**共享不可达时（故障注入实测，2026-12-01）**：
+
+在一个节点上丢弃发往存储私有终结点的包，模拟共享不可达：
+
+| 挂载 | 上游出错的请求（要写诊断） | 恢复连通后 |
+| --- | --- | --- |
+| TLS 隧道 + `hard`（采用） | 一直挂住，直到共享恢复（测试中超过 180 秒） | 几秒内自动完成，诊断完整写入 |
+| TLS 隧道 + `soft,timeo=50,retrans=1` | 同样一直挂住（约 13 分钟，直到恢复）：NFS 客户端连的是本机 stunnel，这段连接一直正常 | 约 1 秒内自动完成 |
+| 不加密 + `soft,timeo=50,retrans=1` | 约 300 秒后 `EIO`，Proxy 记日志后照常响应；排在后面的请求还要等（写入串行，实测 140 秒） | 正常 |
+
+其他请求不受影响：
+- 共享不可达期间，成功的请求（不写诊断）正常返回（实测 107 ms）。
+- Proxy 保持 Ready、不重启。
+
+原因：Proxy 在请求路径上等待诊断写入完成（`recordHttpFailure` 先写后返回）。挂载参数解决不了，根本解法在 Proxy 代码，例如给写入设上限、超时后不阻塞响应。共享出问题时可以：
+- 关闭开关（见下），Proxy 滚动回 emptyDir；
+- 或者先把 `GHCP_PROXY_ERROR_DIAGNOSTICS` 设为 `false` 停止收集。
+
+建议对存储账户与私有终结点做可用性监控。
 
 **运行影响与限制**：
 
@@ -664,7 +684,7 @@ az aks update --resource-group <rg> --name <集群> --enable-secret-rotation --s
 | MySQL 账号初始化 | `azure.test.mjs` | 通过：语法；两种方式的授权；密码只作为绑定参数；输入校验 |
 | PowerShell hooks | `azure.test.mjs`（有 pwsh 时） | 语法解析；每条 az 命令都经 `Invoke-Az`（追加 `--subscription`），kubectl 都显式带 kubeconfig |
 | 仓库卫生 | `azure.test.mjs` | 没有订阅 / 租户 / 对象 ID（只有内置角色定义 ID 和全零示例）、公网 IP、真实主机名、本机路径、私钥或令牌 |
-| 共享诊断（离线） | `azure.test.mjs`、`azure-aks.test.mjs` | 通过：开关默认关闭，存储账户、DNS 区域、私有终结点都带条件；FileStorage、关闭公网与共享密钥、NFS 必须传输加密、`NoRootSquash`、软删除，模板中没有任何账户密钥。渲染后静态 PV（NFS、`encryptInTransit`、RWX、Retain、名字带 namespace、`soft` 挂载、没有 `nodeStageSecretRef`）与 PVC 绑定，Proxy 挂载点等于 `PROXY_ERROR_DIAGNOSTICS_DIR`，`PROXY_INSTANCE_ID` 来自 Pod 名，没有额外的 SecretProviderClass 和 NetworkPolicy 放行，其余四个 PVC 仍是 Azure Disk。诊断开关显式写出，与旧的 overrides 冲突、部署管理的键、缺少存储输出、容量 / `data` 卷过小都能识别。`data` 卷在 AKS 上为 `1Gi`，base 不变 |
+| 共享诊断（离线） | `azure.test.mjs`、`azure-aks.test.mjs` | 通过：开关默认关闭，存储账户、DNS 区域、私有终结点都带条件；FileStorage、关闭公网与共享密钥、NFS 必须传输加密、`NoRootSquash`、软删除，模板中没有任何账户密钥。渲染后静态 PV（NFS、`encryptInTransit`、RWX、Retain、名字带 namespace、默认 `hard` 挂载、没有 `nodeStageSecretRef`）与 PVC 绑定，Proxy 挂载点等于 `PROXY_ERROR_DIAGNOSTICS_DIR`，`PROXY_INSTANCE_ID` 来自 Pod 名，没有额外的 SecretProviderClass 和 NetworkPolicy 放行，其余四个 PVC 仍是 Azure Disk。诊断开关显式写出，与旧的 overrides 冲突、部署管理的键、缺少存储输出、容量 / `data` 卷过小都能识别。`data` 卷在 AKS 上为 `1Gi`，base 不变 |
 | 既有检查 | `node --test deploy/kubernetes/package.test.mjs` | 通过（13 项，未改动） |
 
 **已在 Azure 上执行（2026-10，测试订阅，australiaeast）**：`azd up` 从零部署，四个服务为 r3 镜像。GitHub / GHE.com / Copilot 由集群内 mock 代替（default 与 3 个 GHE.com 企业），不连接真实 GitHub、不调用模型；Login 是真实的 Chromium 登录（经 mock 的 GHE.com 页面与本部署的 SSO SAML）。
@@ -685,7 +705,7 @@ az aks update --resource-group <rg> --name <集群> --enable-secret-rotation --s
 | 来源限制 | 允许列表之外的来源（AKS 的 NAT 出口、互联网扫描）对两个对外主机名均为 403；未配置的主机名 404 |
 | 长请求（经 App GW，`POOL_INFERENCE_TIMEOUT_SECONDS=600`） | SSE 300 秒与 550 秒：200，最大分块间隔 0.25 秒（响应不缓冲）。非流式 300 秒无输出：200（修复内部负载均衡空闲超时之后，见下表）。**r3 下非流式 550 秒无输出：Proxy 在 300 秒返回 502**——Proxy 用 Node 内置 fetch 调上游，其默认响应头超时为 300 秒，与 App GW 无关；r4 已修复，见下一行 |
 | r4（`multi-ea1a29e-amd64-r4`）复测 | 按 digest 导入 ACR，postprovision 重新渲染，四个服务滚动升级到 r4。550 秒无输出的非流式请求（在 Proxy Pod 内经回环地址发出，上游为 northwind mock）：200，550.2 秒；同时的 SSE 550 秒：200，2203 个分块，最大间隔 0.25 秒；Proxy 日志没有上游失败。此时 Proxy 已不再对外，App GW 路径的 550 秒请求没有重测（300 秒的已在修复内部负载均衡空闲超时后通过） |
-| 共享诊断（2026-12-01，NFS） | 另一套从零部署的测试环境，`GHCP_PROXY_SHARED_DIAGNOSTICS=true` 后 `azd provision`：新建 SSD 存储账户（`PremiumV2_ZRS`，公网与共享密钥关闭，NFS 必须传输加密）、32 GiB NFS 共享（基线 3,032 IOPS / 129 MiB/s）、私有终结点与 `privatelink.file` 区域，其余资源不变。两个 Proxy 在可用区 1、2 的不同节点上，经 AzNFS TLS 隧道一次挂载成功，滚动更新约 1 分钟、无中断；共享根目录 `root:1000 2770`，文件 `1000:1000`。上游错误由 mock 产生（不连真实 GitHub）。每个 Pod 写自己的 `instances/<Pod 名>/`，**任一 Pod 都列出并能打开两个 Pod 的全部诊断**；经 Console 列表 12 次结果一致，6 条诊断各打开 6 次均为 200。**经 Console 的 Clear 对两个 Pod 同时生效**（两次，第二次在 NFS 上 rename 覆盖截止时间文件），之后新产生的诊断正常可见。滚动重启换 Pod 后诊断保留；旧 Pod 目录清理命令只删除旧目录。关闭开关后 Proxy 平滑回到 emptyDir、删除 PVC / PV；重新打开后原有诊断仍在 |
+| 共享诊断（2026-12-01，NFS） | 另一套从零部署的测试环境，`GHCP_PROXY_SHARED_DIAGNOSTICS=true` 后 `azd provision`：新建 SSD 存储账户（`PremiumV2_ZRS`，公网与共享密钥关闭，NFS 必须传输加密）、32 GiB NFS 共享（基线 3,032 IOPS / 129 MiB/s）、私有终结点与 `privatelink.file` 区域，其余资源不变。两个 Proxy 在可用区 1、2 的不同节点上，经 AzNFS TLS 隧道一次挂载成功，滚动更新约 1 分钟、无中断；共享根目录 `root:1000 2770`，文件 `1000:1000`。上游错误由 mock 产生（不连真实 GitHub）。每个 Pod 写自己的 `instances/<Pod 名>/`，**任一 Pod 都列出并能打开两个 Pod 的全部诊断**；经 Console 列表 12 次结果一致，6 条诊断各打开 6 次均为 200。**经 Console 的 Clear 对两个 Pod 同时生效**（两次，第二次在 NFS 上 rename 覆盖截止时间文件），之后新产生的诊断正常可见。滚动重启换 Pod 后诊断保留；旧 Pod 目录清理命令只删除旧目录。关闭开关后 Proxy 平滑回到 emptyDir、删除 PVC / PV；重新打开后原有诊断仍在。故障注入（节点上丢弃发往私有终结点的包）：上游出错的请求在共享不可达期间挂住、恢复后自动完成；成功的请求不受影响；`soft` 无效（见第 10.1 节表格） |
 
 **部署中发现并已修复的问题**：
 
@@ -700,7 +720,7 @@ az aks update --resource-group <rg> --name <集群> --enable-secret-rotation --s
 | 单独运行 hook 脚本时读不到 Bicep 输出的整数 | `GHCP_PROXY_REPLICAS=2` 在 azd 环境中没有引号，`Import-AzdEnvironment` 只认带引号的值，渲染报缺值（`azd hooks run` 不受影响，直接运行 `deploy-app.ps1` 会失败） | 同时接受带引号与不带引号的值 |
 | Proxy 内部负载均衡的 TCP 空闲超时为 Azure 默认 4 分钟 | 经 App GW 的 300 秒非流式请求在 268 秒被重置，App GW 返回 502 | 注解 `azure-load-balancer-tcp-idle-timeout: "15"`；LiteLLM 的内部负载均衡需要同样设置（第 7 节） |
 | 诊断共享最初用 SMB + 账户密钥 | 订阅的 Azure Policy（`StorageAccount_DisableLocalAuth_Modify`）在创建时把存储账户的 `allowSharedKeyAccess` 改为 `false`，SMB 挂载 `mount error(13): Permission denied`（网络、密钥、SMB 协议设置都已排除） | 改用 NFS 4.1（不用密钥）；模板显式关闭共享密钥（第 10.1 节） |
-| NFS 默认 `hard` 挂载 | Proxy 在请求路径上等待诊断写入，存储不可达时上游出错的请求会一直挂住 | PV 挂载参数 `soft,timeo=50,retrans=1` |
+| 共享诊断不可达时请求挂住 | 故障注入：Proxy 在请求路径上等待诊断写入，共享不可达时上游出错的请求挂住；`soft` 在 TLS 隧道下无效，不加密时约 300 秒才放弃 | 部署层面无解，保留传输加密和默认 `hard`，写入文档；根本解法需要改 Proxy（写入不阻塞响应） |
 
 **测试订阅的成本自动化**：每天约 16:00 UTC，一个外部主体停止 AKS、MySQL 与 App GW，并把未挂载的数据盘从 `Premium_ZRS` 改为 `Standard_LRS`；改后的盘不属于任何可用区，再也挂不到可用区中的节点（Pod 停在 `FailedAttachVolume`），只能删除后重建。客户订阅有类似策略时，应把本部署的资源组与 AKS 节点资源组排除在外。
 
@@ -721,5 +741,5 @@ az aks update --resource-group <rg> --name <集群> --enable-secret-rotation --s
 - `SSO_PUBLIC_BASE_URL` 改变需要同步 GitHub SAML 设置（public-access-design.md 第 8 节）。
 - 复用 VNet / AKS 时模板在别的资源组创建资源，不能 `azd down`。
 - Proxy 的 `verify-ca` 不校验 MySQL 主机名（产品行为）。
-- 共享诊断：Proxy Pod 启动依赖共享可用；Clear 不删除其他 Pod 的文件，旧 Pod 的子目录需要手工清理；存储不可达时的 `soft` 超时没有做故障注入实测（第 10.1 节）。
+- 共享诊断：共享不可达时，上游出错的 Proxy 请求会挂住直到共享恢复（实测，第 10.1 节；根本解法在 Proxy 代码）；Proxy Pod 启动依赖共享可用；Clear 不删除其他 Pod 的文件，旧 Pod 的子目录需要手工清理。
 - 需要客户确认：订阅与地域、网段规划（尤其与 LiteLLM / 本地网络的重叠）、是否私有集群、MySQL SKU 与高可用、对外主机名与证书、管理员与开发者出口网段、GitHub 侧是否启用 IP 允许列表、日志保留与预算。
