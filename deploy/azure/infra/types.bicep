@@ -74,4 +74,6 @@ type existingPrivateDnsZones = {
   acr: string?
   keyVault: string?
   mysql: string?
+  @description('privatelink.file.core.windows.net（只在 proxySharedDiagnostics 时使用）。')
+  file: string?
 }

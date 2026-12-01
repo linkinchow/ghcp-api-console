@@ -15,6 +15,9 @@ param tags = json(readEnvironmentVariable('GHCP_TAGS', '{}'))
 param githubHosting = readEnvironmentVariable('GHCP_GITHUB_HOSTING', 'github.com')
 param proxyReplicas = int(readEnvironmentVariable('GHCP_PROXY_REPLICAS', '2'))
 param kubernetesNamespace = readEnvironmentVariable('GHCP_NAMESPACE', 'ghcp')
+param proxySharedDiagnostics = bool(readEnvironmentVariable('GHCP_PROXY_SHARED_DIAGNOSTICS', 'false'))
+param proxyDiagnosticsShareQuotaGiB = int(readEnvironmentVariable('GHCP_PROXY_DIAGNOSTICS_SHARE_GB', '5'))
+param diagnosticsStorageSkuName = readEnvironmentVariable('GHCP_DIAGNOSTICS_STORAGE_SKU_NAME', '')
 
 // ---- 网络 ----
 param vnetAddressPrefixes = json(readEnvironmentVariable('GHCP_VNET_ADDRESS_PREFIXES', '["10.40.0.0/16"]'))

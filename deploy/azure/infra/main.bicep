@@ -24,7 +24,7 @@ param location string
 @description('追加在资源名后的后缀（例如地域代码），可为空。')
 param resourceSuffix string = ''
 
-@description('直接指定资源名（只给需要的键）：resourceGroup、vnet、aks、acr、keyVault、mysql。')
+@description('直接指定资源名（只给需要的键）：resourceGroup、vnet、aks、acr、keyVault、mysql、diagnosticsStorage。')
 param nameOverrides object = {}
 
 @description('所有资源的标签（按客户的标签规范填写）。')
@@ -48,6 +48,22 @@ param proxyReplicas int = 2
 @description('应用所在的 Kubernetes namespace。与 Workload Identity 的联合凭据 subject 绑定，部署后不要更改。')
 param kubernetesNamespace string = 'ghcp'
 
+@description('Proxy 错误诊断的共享存储（Azure Files SMB + 私有终结点）。默认 false：诊断在每个 Pod 自己的 emptyDir，多副本时 Console 只看到响应它的那个 Pod 的诊断。打开后所有副本挂载同一个共享（README 第 10.1 节）。是否收集诊断由 GHCP_PROXY_ERROR_DIAGNOSTICS 单独决定。')
+param proxySharedDiagnostics bool = false
+
+@description('诊断共享的配额（GiB）。Standard 共享按实际用量计费，配额只是上限；每个 Pod 最多写 PROXY_ERROR_DIAGNOSTICS_MAX_FILES × PROXY_ERROR_DIAGNOSTICS_MAX_FILE_MB（默认 5 × 50 MiB）。')
+@minValue(1)
+@maxValue(1024)
+param proxyDiagnosticsShareQuotaGiB int = 5
+
+@description('诊断存储账户的 SKU；空 = 有可用区时 Standard_ZRS，否则 Standard_LRS。')
+@allowed([
+  ''
+  'Standard_ZRS'
+  'Standard_LRS'
+])
+param diagnosticsStorageSkuName string = ''
+
 // ---------------------------------------------------------------------------
 // 网络（新建，或复用已有 VNet，例如 LiteLLM 的 VNet）
 // ---------------------------------------------------------------------------
@@ -59,7 +75,7 @@ param vnetAddressPrefixes array = [
 @description('AKS 节点子网（Azure CNI Overlay，只有节点占地址）。')
 param aksSubnetPrefix string = '10.40.0.0/22'
 
-@description('私有终结点子网（ACR、Key Vault、MySQL）。')
+@description('私有终结点子网（ACR、Key Vault、MySQL，以及可选的诊断存储）。')
 param privateEndpointSubnetPrefix string = '10.40.4.0/26'
 
 @description('内部负载均衡前端子网（SSO、Console、可选 Proxy 的固定内网 IP）。')
@@ -281,7 +297,7 @@ param appGatewayPublicIpIdleTimeoutMinutes int = 15
 var suf = empty(resourceSuffix) ? '' : '-${resourceSuffix}'
 var base = '${environmentName}${suf}'
 var baseFlat = toLower(replace(base, '-', ''))
-// 全局唯一的名字（ACR、Key Vault、MySQL 都有公网 DNS 名）带 6 位后缀，同一订阅 + 环境重复部署时不变。
+// 全局唯一的名字（ACR、Key Vault、MySQL、诊断存储账户都有公网 DNS 名）带 6 位后缀，同一订阅 + 环境重复部署时不变。
 var uniq = substring(uniqueString(subscription().id, environmentName, resourceSuffix), 0, 6)
 
 var names = {
@@ -291,6 +307,7 @@ var names = {
   acr: nameOverrides.?acr ?? 'acr${take(baseFlat, 41)}${uniq}'
   keyVault: nameOverrides.?keyVault ?? 'kv${take(baseFlat, 16)}${uniq}'
   mysql: nameOverrides.?mysql ?? 'mysql-${take(toLower(base), 50)}-${uniq}'
+  diagnosticsStorage: nameOverrides.?diagnosticsStorage ?? 'st${take(baseFlat, 16)}${uniq}'
   logAnalytics: 'log-${base}'
   workloadIdentity: 'id-${base}-ghcp-workload'
   appGatewayIdentity: 'id-${base}-appgw'
@@ -303,6 +320,8 @@ var byoVnet = !empty(existingVnetName)
 var byoAks = !empty(existingAksClusterName)
 var zonal = !empty(availabilityZones)
 var effectiveDiskSku = !empty(diskSkuName) ? diskSkuName : (zonal ? 'Premium_ZRS' : 'Premium_LRS')
+var effectiveDiagnosticsStorageSku = !empty(diagnosticsStorageSkuName) ? diagnosticsStorageSkuName : (zonal ? 'Standard_ZRS' : 'Standard_LRS')
+var diagnosticsShareName = 'ghcp-proxy-diagnostics'
 
 var pa = publicAccess
 var proxyPublic = pa.?proxy ?? false
@@ -400,10 +419,23 @@ module mysqlDnsZone 'modules/private-dns-zone.bicep' = if (empty(existingPrivate
   }
 }
 
+// Azure Files 私有终结点的区域，只在共享诊断打开时需要。
+module fileDnsZone 'modules/private-dns-zone.bicep' = if (proxySharedDiagnostics && empty(existingPrivateDnsZoneIds.?file ?? '')) {
+  name: 'ghcp-dns-file'
+  scope: rg
+  params: {
+    zoneName: 'privatelink.file.${environment().suffixes.storage}'
+    vnetId: network.outputs.vnetId
+    linkName: dnsZoneLinkName
+    tags: tags
+  }
+}
+
 var dnsZoneIds = {
   acr: empty(existingPrivateDnsZoneIds.?acr ?? '') ? acrDnsZone!.outputs.id : existingPrivateDnsZoneIds.acr!
   keyVault: empty(existingPrivateDnsZoneIds.?keyVault ?? '') ? keyVaultDnsZone!.outputs.id : existingPrivateDnsZoneIds.keyVault!
   mysql: empty(existingPrivateDnsZoneIds.?mysql ?? '') ? mysqlDnsZone!.outputs.id : existingPrivateDnsZoneIds.mysql!
+  file: !proxySharedDiagnostics ? '' : (empty(existingPrivateDnsZoneIds.?file ?? '') ? fileDnsZone!.outputs.id : existingPrivateDnsZoneIds.file!)
 }
 
 var ilbIps = {
@@ -588,6 +620,23 @@ module mysqlAdminSecret 'modules/key-vault-secret.bicep' = if (!empty(mysqlAdmin
     keyVaultName: keyVault.outputs.name
     secretName: 'mysql-admin-password'
     secretValue: mysqlAdminPassword
+  }
+}
+
+// Proxy 错误诊断的共享存储（可选）。账户名与密钥由模块经 ARM 写入 Key Vault。
+module diagnosticsStorage 'modules/diagnostics-storage.bicep' = if (proxySharedDiagnostics) {
+  name: 'ghcp-diagnostics-storage'
+  scope: rg
+  params: {
+    location: location
+    name: names.diagnosticsStorage
+    shareName: diagnosticsShareName
+    skuName: effectiveDiagnosticsStorageSku
+    shareQuotaGiB: proxyDiagnosticsShareQuotaGiB
+    privateEndpointSubnetId: network.outputs.peSubnetId
+    privateDnsZoneId: dnsZoneIds.file
+    keyVaultName: keyVault.outputs.name
+    tags: tags
   }
 }
 
@@ -952,6 +1001,10 @@ output GHCP_NAMESPACE string = kubernetesNamespace
 output GHCP_GITHUB_HOSTING string = githubHosting
 output GHCP_PROXY_REPLICAS int = proxyReplicas
 output GHCP_DISK_SKU string = effectiveDiskSku
+output GHCP_PROXY_SHARED_DIAGNOSTICS bool = proxySharedDiagnostics
+output GHCP_DIAGNOSTICS_STORAGE_ACCOUNT string = proxySharedDiagnostics ? diagnosticsStorage!.outputs.name : ''
+output GHCP_DIAGNOSTICS_SHARE_NAME string = proxySharedDiagnostics ? diagnosticsStorage!.outputs.shareName : ''
+output GHCP_DIAGNOSTICS_SHARE_QUOTA_GIB int = proxySharedDiagnostics ? diagnosticsStorage!.outputs.shareQuotaGiB : 0
 output GHCP_NETWORK_POLICY_ENGINE string = byoAks ? 'unknown' : networkPolicy
 output GHCP_BYO_NETWORK bool = byoVnet
 output GHCP_BYO_AKS bool = byoAks

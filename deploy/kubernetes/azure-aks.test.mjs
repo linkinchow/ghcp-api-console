@@ -79,6 +79,8 @@ function rendered(name) {
       'azure-aks-all': () => renderComposed(['namespace: ghcp', 'resources:', '  - ../github-com', 'components:',
         '  - ../../components/azure-aks', '  - ../../components/network-policy', '  - ../../components/mysql-dba-schema',
         '  - ../../components/azure-proxy-ilb']),
+      'azure-aks-shared-diagnostics': () => renderComposed(['namespace: ghcp', 'resources:', '  - ../github-com', 'components:',
+        '  - ../../components/azure-aks', '  - ../../components/network-policy', '  - ../../components/azure-shared-diagnostics']),
     }[name]();
     cache.set(name, value);
   }
@@ -218,6 +220,41 @@ test('persistent volumes use the Azure Disk class; zone behaviour and data reten
     assert.equal(storageClass.allowVolumeExpansion, true);
     assert.match(storageClass.parameters.skuName, /^(Premium|StandardSSD)_(ZRS|LRS)$/);
   }
+});
+
+test('Proxy data emptyDir: 1Gi on AKS (the base 256Mi barely exceeds the 250 MiB diagnostics cap)', () => {
+  for (const name of ALL) {
+    const data = podSpec(rendered(name).objects, 'proxy').volumes.find((v) => v.name === 'data');
+    assert.deepEqual(data.emptyDir, { sizeLimit: '1Gi' }, name);
+  }
+  const base = readFileSync(path.join(directory, 'base/proxy.yaml'), 'utf8');
+  assert.match(base, /- name: data\r?\n\s+emptyDir:\r?\n\s+sizeLimit: 256Mi/, 'the base itself is unchanged');
+});
+
+test('shared diagnostics component: RWX Azure Files PV/PVC, Proxy mounts it at the diagnostics directory', () => {
+  const { objects } = rendered('azure-aks-shared-diagnostics');
+  const pv = named(objects, 'PersistentVolume', 'ghcp-proxy-diagnostics');
+  assert.deepEqual(pv.spec.accessModes, ['ReadWriteMany']);
+  assert.equal(pv.spec.persistentVolumeReclaimPolicy, 'Retain');
+  assert.equal(pv.spec.csi.driver, 'file.csi.azure.com');
+  assert.match(pv.spec.csi.volumeHandle, /^REPLACE_RESOURCE_GROUP#REPLACE_DIAGNOSTICS_STORAGE_ACCOUNT#/);
+  assert.equal(pv.spec.claimRef.namespace, 'REPLACE_NAMESPACE', 'cluster-scoped: kustomize does not rewrite it, the renderer does');
+  const claims = byKind(objects, 'PersistentVolumeClaim');
+  const shared = claims.find((c) => c.metadata.name === 'ghcp-proxy-diagnostics');
+  assert.deepEqual([shared.spec.storageClassName, shared.spec.volumeName, shared.metadata.namespace], ['', 'ghcp-proxy-diagnostics', 'ghcp']);
+  // azure-aks patches only the four RWO claims (its `test` op would fail on this RWX claim if the order were reversed).
+  assert.deepEqual(claims.filter((c) => c.spec.storageClassName === 'ghcp-azure-disk').length, 4);
+  const spec = podSpec(objects, 'proxy');
+  const proxy = spec.containers.find((c) => c.name === 'proxy');
+  const configDir = named(objects, 'ConfigMap', 'ghcp-proxy-config').data.PROXY_ERROR_DIAGNOSTICS_DIR;
+  assert.equal(proxy.volumeMounts.find((m) => m.name === 'diagnostics').mountPath, configDir);
+  assert.equal(proxy.env.find((e) => e.name === 'PROXY_ERROR_DIAGNOSTICS_SHARED').value, 'true');
+  assert.equal(proxy.env.find((e) => e.name === 'PROXY_INSTANCE_ID').valueFrom.fieldRef.fieldPath, 'metadata.name');
+  assert.equal(named(objects, 'ConfigMap', 'ghcp-proxy-config').data.PROXY_ERROR_DIAGNOSTICS_ENABLED, 'false', 'collection stays a separate decision');
+  // Other services are untouched.
+  for (const service of ['sso', 'login', 'console']) assert.ok(!podSpec(objects, service).volumes.some((v) => v.name === 'diagnostics'));
+  const text = readFileSync(path.join(directory, 'components', 'azure-shared-diagnostics', 'kustomization.yaml'), 'utf8');
+  assert.match(text, /^kind: Component$/m);
 });
 
 test('the MySQL CA bundle holds exactly the two Azure roots, verified by fingerprint', () => {

@@ -1,0 +1,104 @@
+# 静态 PV：存储账户与共享由 Bicep 创建（不用动态供应：动态供应会在节点资源组里另建存储账户、私有终结点和
+# privatelink.file 私有 DNS 区域，脱离 IaC，且与 VNet 已链接的同名区域冲突）。
+#
+# - ReadWriteMany：不同节点、不同可用区的 Proxy Pod 同时挂载（ZRS 共享不绑定可用区）。
+# - persistentVolumeReclaimPolicy: Retain，删除 PVC / PV 都不会删除共享和数据；共享随存储账户删除。
+# - 挂载由节点上的 Azure Files CSI 驱动完成（主机网络，TCP 445 到私有终结点），不是 Pod 的流量，NetworkPolicy 不需要放行 445。
+# - SMB 没有 POSIX 属主：uid/gid/file_mode/dir_mode 决定挂载点里所有文件对容器的呈现。Proxy 以 1000:1000 运行，
+#   只给属主和属组读写；fsGroup 对 SMB 挂载不起作用（以挂载参数为准）。
+# - cache=strict + actimeo=1：别的副本新写的诊断和 Clear 截止时间最多 1 秒后可见（诊断量很小，元数据请求的费用可以忽略）。
+# - nosharesock：不与同一节点上其他 SMB 挂载共用 TCP 连接，避免相互影响。
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: ghcp-proxy-diagnostics
+  labels:
+    app.kubernetes.io/name: ghcp-proxy
+    app.kubernetes.io/component: proxy-diagnostics
+  annotations:
+    pv.kubernetes.io/provisioned-by: file.csi.azure.com
+spec:
+  capacity:
+    storage: 5Gi
+  accessModes:
+    - ReadWriteMany
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  claimRef:
+    namespace: REPLACE_NAMESPACE
+    name: ghcp-proxy-diagnostics
+  mountOptions:
+    - vers=3.1.1
+    - uid=1000
+    - gid=1000
+    - dir_mode=0770
+    - file_mode=0660
+    - mfsymlinks
+    - cache=strict
+    - actimeo=1
+    - nosharesock
+  csi:
+    driver: file.csi.azure.com
+    # 集群内唯一：<资源组>#<存储账户>#<共享>。
+    volumeHandle: REPLACE_RESOURCE_GROUP#REPLACE_DIAGNOSTICS_STORAGE_ACCOUNT#ghcp-proxy-diagnostics
+    volumeAttributes:
+      shareName: ghcp-proxy-diagnostics
+    # 由下面的 SecretProviderClass 从 Key Vault 同步（azurestorageaccountname / azurestorageaccountkey）。
+    nodeStageSecretRef:
+      name: ghcp-proxy-diagnostics-storage
+      namespace: REPLACE_NAMESPACE
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ghcp-proxy-diagnostics
+  labels:
+    app.kubernetes.io/name: ghcp-proxy
+    app.kubernetes.io/component: proxy-diagnostics
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: ""
+  volumeName: ghcp-proxy-diagnostics
+  # 固定 1Gi，只用于与 PV 绑定（PV 容量 ≥ 请求）。真正的上限是共享配额（PV 的 capacity 与之相同，仅作说明）；
+  # 静态 PVC 的请求不能修改，所以调整配额不改这里。
+  resources:
+    requests:
+      storage: 1Gi
+---
+# 存储账户名与密钥（Bicep 经 ARM 写入 Key Vault）→ Secret ghcp-proxy-diagnostics-storage，供 Azure Files CSI 驱动挂载。
+# 只有 Proxy 的 init 容器挂载这个卷（kubelet 只挂载被容器使用的卷），Proxy 进程本身看不到密钥文件。
+# 同步出的 Secret 在最后一个挂载它的 Pod 删除后被回收；新 Pod 启动时 Azure Files 卷会先因 Secret 不存在而重试，
+# 几秒后（Secrets Store 卷挂载完成、Secret 重建）自动成功。
+apiVersion: secrets-store.csi.x-k8s.io/v1
+kind: SecretProviderClass
+metadata:
+  name: ghcp-proxy-diagnostics-kv
+  labels:
+    app.kubernetes.io/name: ghcp-proxy
+spec:
+  provider: azure
+  parameters:
+    usePodIdentity: "false"
+    clientID: REPLACE_WORKLOAD_CLIENT_ID
+    keyvaultName: REPLACE_KEY_VAULT_NAME
+    tenantId: REPLACE_TENANT_ID
+    cloudName: ""
+    objects: |
+      array:
+        - |
+          objectName: ghcp-diagnostics-storage-account
+          objectType: secret
+          objectAlias: azurestorageaccountname
+        - |
+          objectName: ghcp-diagnostics-storage-key
+          objectType: secret
+          objectAlias: azurestorageaccountkey
+  secretObjects:
+    - secretName: ghcp-proxy-diagnostics-storage
+      type: Opaque
+      data:
+        - objectName: azurestorageaccountname
+          key: azurestorageaccountname
+        - objectName: azurestorageaccountkey
+          key: azurestorageaccountkey
