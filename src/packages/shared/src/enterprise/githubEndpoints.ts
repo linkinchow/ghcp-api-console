@@ -49,6 +49,8 @@ export interface GithubEndpoints extends GithubDeployment {
 export interface ApiBaseUrls {
   api: string;
   copilotApi: string;
+  /** Copilot chat attachment uploads (`uploads.github.com` / `uploads.<sub>.ghe.com`). */
+  uploads: string;
 }
 
 const GHE_COM_AUTH_HOST = 'auth.ghe.com';
@@ -82,8 +84,14 @@ export function githubEndpoints(profile: GithubEndpointsProfile): Readonly<Githu
  * GHE.com keeps the web origin's scheme and port so mock `<sub>.ghe.com` hosts derive matching API hosts.
  */
 export function defaultApiBaseUrls(github: Pick<GithubDeployment, 'baseUrl' | 'isGheCom'>): ApiBaseUrls {
-  if (!github.isGheCom) return { api: 'https://api.github.com', copilotApi: 'https://api.githubcopilot.com' };
-  return { api: prefixHost(github.baseUrl, 'api'), copilotApi: prefixHost(github.baseUrl, 'copilot-api') };
+  if (!github.isGheCom) {
+    return { api: 'https://api.github.com', copilotApi: 'https://api.githubcopilot.com', uploads: 'https://uploads.github.com' };
+  }
+  return {
+    api: prefixHost(github.baseUrl, 'api'),
+    copilotApi: prefixHost(github.baseUrl, 'copilot-api'),
+    uploads: prefixHost(github.baseUrl, 'uploads'),
+  };
 }
 
 function prefixHost(origin: string, label: string): string {

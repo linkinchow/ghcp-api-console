@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -43,4 +43,33 @@ function readAutoMigrateInChild(directory: string, value: string | undefined): s
   assert.equal(result.error, undefined);
   assert.equal(result.status, 0, result.stderr);
   return result.stdout.trim();
+}
+
+test('image upload mode and the inbound body limit default to always and 64 MiB', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'proxy-config-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const expression = 'JSON.stringify({ mode: config.imageUploadMode, limit: config.maxRequestBodyBytes })';
+  assert.deepEqual(JSON.parse(readConfigInChild(directory, {}, expression).stdout),
+    { mode: 'always', limit: 64 * 1024 * 1024 });
+  assert.deepEqual(JSON.parse(readConfigInChild(directory, { PROXY_IMAGE_UPLOAD_MODE: ' AUTO ', PROXY_MAX_REQUEST_BODY_MB: '8' }, expression).stdout),
+    { mode: 'auto', limit: 8 * 1024 * 1024 });
+  const invalid = readConfigInChild(directory, { PROXY_IMAGE_UPLOAD_MODE: 'sometimes' }, expression, false);
+  assert.notEqual(invalid.status, 0);
+  assert.match(invalid.stderr, /Invalid PROXY_IMAGE_UPLOAD_MODE "sometimes"\. Expected "always", "auto", or "off"\./);
+});
+
+function readConfigInChild(directory: string, env: Record<string, string>, expression: string, expectSuccess = true): SpawnSyncReturns<string> {
+  const configUrl = new URL('./config.js', import.meta.url).href;
+  const result = spawnSync(process.execPath, [
+    '--import', 'tsx',
+    '--input-type=module',
+    '--eval', `const { config } = await import(${JSON.stringify(configUrl)}); console.log(${expression});`,
+  ], {
+    encoding: 'utf8',
+    timeout: 60_000,
+    env: { PATH: process.env.PATH, DOTENV_CONFIG_PATH: join(directory, 'missing.env'), ...env },
+  });
+  assert.equal(result.error, undefined);
+  if (expectSuccess) assert.equal(result.status, 0, result.stderr);
+  return result;
 }

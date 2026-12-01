@@ -6,4 +6,6 @@ export interface CopilotAuthContext {
   api: string;
   /** The account's enterprise; prefixes model caches and records request statistics (design §5.4, §6). */
   enterpriseId?: EnterpriseId;
+  /** The enterprise's Copilot attachment upload endpoint; without it images stay inline. */
+  attachmentUploadUrl?: string;
 }
