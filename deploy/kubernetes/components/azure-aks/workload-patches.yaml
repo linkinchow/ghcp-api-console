@@ -22,6 +22,12 @@ spec:
             readOnly: true
             volumeAttributes:
               secretProviderClass: ghcp-proxy-kv
+        # base 的 256Mi 与诊断默认上限（5 个文件 × 50 MiB = 250 MiB）几乎相等，写满时 Pod 会因超出 sizeLimit 被驱逐。
+        # emptyDir 在节点 OS 盘上（默认 128 GiB 托管盘），sizeLimit 是驱逐阈值，不预留空间。
+        # deploy/azure 按 GHCP_PROXY_DATA_SIZE_LIMIT 覆盖（默认 1Gi）。
+        - name: data
+          emptyDir:
+            sizeLimit: 1Gi
 ---
 apiVersion: apps/v1
 kind: Deployment

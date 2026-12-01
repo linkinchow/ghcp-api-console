@@ -1,0 +1,66 @@
+# 静态 PV：存储账户与共享由 Bicep 创建（不用动态供应：动态供应会在节点资源组里另建存储账户、私有终结点和
+# privatelink.file 私有 DNS 区域，脱离 IaC，且与 VNet 已链接的同名区域冲突）。
+#
+# - ReadWriteMany：不同节点、不同可用区的 Proxy Pod 同时挂载（ZRS 共享不绑定可用区）。
+# - persistentVolumeReclaimPolicy: Retain，删除 PVC / PV 都不会删除共享和数据；共享随存储账户删除。
+# - NFS 4.1，不用账户密钥（没有 nodeStageSecretRef）；访问只经私有终结点。
+# - encryptInTransit：节点上的 CSI 驱动经 AzNFS（stunnel）建立 TLS 隧道；存储账户要求 NFS 传输加密，不加密的挂载会被拒绝。
+# - 挂载由节点发起（主机网络，TCP 2049 到私有终结点），不是 Pod 的流量，NetworkPolicy 不需要放行。
+# - 属主：驱动挂载后把挂载点的属组改为 Pod 的 fsGroup（Proxy 为 1000，fsGroupChangePolicy: OnRootMismatch），
+#   权限 0770；Proxy 以 1000:1000 运行，新建的目录和文件属于 1000:1000。
+# - actimeo=1：别的副本新写的诊断与 Clear 截止时间最多约 1 秒后可见（诊断量很小，属性请求的开销可以忽略）。
+# - 使用驱动默认的 hard 挂载。Proxy 在请求路径上等待诊断写入完成，所以共享不可达时上游出错的请求会挂住，
+#   共享恢复后自动完成（成功的请求不写诊断，不受影响）。实测 soft 在 TLS 隧道下不生效，不加密时也要约 300 秒才放弃，
+#   所以不用 soft（deploy/azure/README.md 第 10.1 节）。
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: ghcp-proxy-diagnostics
+  labels:
+    app.kubernetes.io/name: ghcp-proxy
+    app.kubernetes.io/component: proxy-diagnostics
+  annotations:
+    pv.kubernetes.io/provisioned-by: file.csi.azure.com
+spec:
+  capacity:
+    storage: 32Gi
+  accessModes:
+    - ReadWriteMany
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  claimRef:
+    namespace: REPLACE_NAMESPACE
+    name: ghcp-proxy-diagnostics
+  mountOptions:
+    - noresvport
+    - actimeo=1
+  csi:
+    driver: file.csi.azure.com
+    # 集群内唯一：<资源组>#<存储账户>#<共享>。
+    volumeHandle: REPLACE_RESOURCE_GROUP#REPLACE_DIAGNOSTICS_STORAGE_ACCOUNT#ghcp-proxy-diagnostics
+    volumeAttributes:
+      protocol: nfs
+      resourceGroup: REPLACE_RESOURCE_GROUP
+      storageAccount: REPLACE_DIAGNOSTICS_STORAGE_ACCOUNT
+      shareName: ghcp-proxy-diagnostics
+      encryptInTransit: "true"
+      mountPermissions: "0770"
+      fsGroupChangePolicy: OnRootMismatch
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ghcp-proxy-diagnostics
+  labels:
+    app.kubernetes.io/name: ghcp-proxy
+    app.kubernetes.io/component: proxy-diagnostics
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: ""
+  volumeName: ghcp-proxy-diagnostics
+  # 固定 1Gi，只用于与 PV 绑定（PV 容量 ≥ 请求）。真正的上限是共享的预置容量（PV 的 capacity 与之相同，仅作说明）；
+  # 静态 PVC 的请求不能修改，所以调整容量不改这里。
+  resources:
+    requests:
+      storage: 1Gi

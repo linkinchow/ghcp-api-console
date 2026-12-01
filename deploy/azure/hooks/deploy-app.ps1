@@ -49,6 +49,12 @@ if (-not ($rendered | Select-String -SimpleMatch 'name: ghcp-proxy-ilb')) {
 foreach ($name in @('sso', 'login', 'proxy', 'console')) {
   Invoke-Kubectl -Arguments @('-n', $namespace, 'rollout', 'status', "deployment/ghcp-$name", '--timeout=10m') -AllowFailure
 }
+# 关闭共享诊断（GHCP_PROXY_SHARED_DIAGNOSTICS=false）后 Proxy 已滚动回 emptyDir：删除共享卷的 PVC 与 PV。
+# 只删 Kubernetes 对象；存储账户、共享和其中的诊断保留，见 README 第 10.1 节。
+if (-not ($rendered | Select-String -SimpleMatch 'claimName: ghcp-proxy-diagnostics')) {
+  Invoke-Kubectl -Arguments @('-n', $namespace, 'delete', 'persistentvolumeclaim/ghcp-proxy-diagnostics', '--ignore-not-found', '--wait=false') | Out-Null
+  Invoke-Kubectl -Arguments @('delete', "persistentvolume/ghcp-proxy-diagnostics-$namespace", '--ignore-not-found', '--wait=false') | Out-Null
+}
 Invoke-Kubectl -Arguments @('-n', $namespace, 'get', 'pods,svc', '-o', 'wide') -AllowFailure
 
 $ssoBase = if ($env:GHCP_SSO_PUBLIC_BASE_URL) { $env:GHCP_SSO_PUBLIC_BASE_URL }

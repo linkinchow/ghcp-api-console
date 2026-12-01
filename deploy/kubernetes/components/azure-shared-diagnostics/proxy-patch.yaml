@@ -1,0 +1,25 @@
+# Proxy：共享诊断目录 + 实例标识。env 优先于 envFrom，ConfigMap 里的同名值不会覆盖这里。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ghcp-proxy
+spec:
+  template:
+    spec:
+      containers:
+        - name: proxy
+          env:
+            - name: PROXY_ERROR_DIAGNOSTICS_SHARED
+              value: "true"
+            - name: PROXY_INSTANCE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          volumeMounts:
+            # 与 base 的 PROXY_ERROR_DIAGNOSTICS_DIR 相同；挂载在 data emptyDir 的子目录上。
+            - name: diagnostics
+              mountPath: /data/error-diagnostics
+      volumes:
+        - name: diagnostics
+          persistentVolumeClaim:
+            claimName: ghcp-proxy-diagnostics

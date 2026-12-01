@@ -59,6 +59,25 @@ const truthy = (value, fallback = false) => {
   return ['true', '1', 'yes'].includes(String(value).toLowerCase());
 };
 
+/** Kubernetes 数量 → MiB（只接受 Mi / Gi，emptyDir sizeLimit 用）。不合法返回 NaN。 */
+export function quantityMiB(value) {
+  const match = /^([1-9][0-9]{0,5})(Mi|Gi)$/.exec(String(value ?? ''));
+  if (!match) return Number.NaN;
+  return Number(match[1]) * (match[2] === 'Gi' ? 1024 : 1);
+}
+
+/** 与 Proxy config.ts readBoolean 相同的写法；不是布尔值返回 undefined。 */
+function proxyBoolean(value) {
+  if (/^(1|true|yes|on)$/i.test(String(value))) return true;
+  if (/^(0|false|no|off)$/i.test(String(value))) return false;
+  return undefined;
+}
+
+// 由部署（GHCP_PROXY_SHARED_DIAGNOSTICS / components/azure-shared-diagnostics）决定，不能经 GHCP_PROXY_CONFIG_OVERRIDES 设置。
+const DIAGNOSTICS_MANAGED_KEYS = ['PROXY_ERROR_DIAGNOSTICS_SHARED', 'PROXY_INSTANCE_ID', 'PROXY_ERROR_DIAGNOSTICS_DIR'];
+const DIAGNOSTICS_DIR = '/data/error-diagnostics';
+const DIAGNOSTICS_COMPONENT_NAME = 'ghcp-proxy-diagnostics';
+
 /** 10.40.0.0/22 → 10.40.0.0/255.255.252.0（MySQL 账号的 host 写法）。 */
 export function cidrToMysqlHost(cidr) {
   if (!isCidr(cidr)) throw new Error(`not a CIDR: ${cidr}`);
@@ -365,9 +384,67 @@ export function renderOverlay(env, outDir, options = {}) {
         if (!/^[A-Z][A-Z0-9_]*$/.test(key) || typeof value !== 'string') problems.errors.push(`GHCP_PROXY_CONFIG_OVERRIDES.${key} must be a string`);
         else if (['API_KEY', 'MYSQL_URL', 'INTERNAL_API_TOKEN', 'SESSION_SECRET', 'MODELS_ADMIN_COPILOT_TOKEN'].includes(key)) {
           problems.errors.push(`GHCP_PROXY_CONFIG_OVERRIDES.${key}: secrets belong in Key Vault, not in a ConfigMap`);
+        } else if (DIAGNOSTICS_MANAGED_KEYS.includes(key)) {
+          problems.errors.push(`GHCP_PROXY_CONFIG_OVERRIDES.${key} is set by the deployment: use GHCP_PROXY_SHARED_DIAGNOSTICS (README section 10.1)`);
         } else proxyConfig[key] = value;
       }
     }
+  }
+
+  // ---- Proxy 错误诊断：是否收集（GHCP_PROXY_ERROR_DIAGNOSTICS）与存放位置（GHCP_PROXY_SHARED_DIAGNOSTICS）是两个显式开关 ----
+  // base 的 ConfigMap 默认 PROXY_ERROR_DIAGNOSTICS_ENABLED=false（代码默认是 true）；这里总是写出明确的值。
+  // 旧环境可能已经用 GHCP_PROXY_CONFIG_OVERRIDES 打开：没有设置 GHCP_PROXY_ERROR_DIAGNOSTICS 时沿用它。
+  const diagnosticsSetting = env.GHCP_PROXY_ERROR_DIAGNOSTICS;
+  const overrideDiagnostics = proxyConfig.PROXY_ERROR_DIAGNOSTICS_ENABLED;
+  let diagnosticsEnabled = false;
+  if (diagnosticsSetting !== undefined && String(diagnosticsSetting).trim() !== '') {
+    const value = proxyBoolean(diagnosticsSetting);
+    if (value === undefined) problems.errors.push('GHCP_PROXY_ERROR_DIAGNOSTICS must be true or false');
+    else {
+      diagnosticsEnabled = value;
+      if (overrideDiagnostics !== undefined && proxyBoolean(overrideDiagnostics) !== value) {
+        problems.errors.push('GHCP_PROXY_ERROR_DIAGNOSTICS and GHCP_PROXY_CONFIG_OVERRIDES.PROXY_ERROR_DIAGNOSTICS_ENABLED disagree: keep only GHCP_PROXY_ERROR_DIAGNOSTICS');
+      }
+    }
+  } else if (overrideDiagnostics !== undefined) {
+    const value = proxyBoolean(overrideDiagnostics);
+    if (value === undefined) problems.errors.push('GHCP_PROXY_CONFIG_OVERRIDES.PROXY_ERROR_DIAGNOSTICS_ENABLED must be true or false');
+    else diagnosticsEnabled = value;
+  }
+  proxyConfig.PROXY_ERROR_DIAGNOSTICS_ENABLED = diagnosticsEnabled ? 'true' : 'false';
+
+  const maxFiles = Number(proxyConfig.PROXY_ERROR_DIAGNOSTICS_MAX_FILES ?? 5);
+  const maxFileMiB = Number(proxyConfig.PROXY_ERROR_DIAGNOSTICS_MAX_FILE_MB ?? 50);
+  const perInstanceMiB = maxFiles * maxFileMiB;
+  const sharedDiagnostics = truthy(env.GHCP_PROXY_SHARED_DIAGNOSTICS);
+  const dataSizeLimit = String(env.GHCP_PROXY_DATA_SIZE_LIMIT || '1Gi').trim();
+  const dataSizeMiB = quantityMiB(dataSizeLimit);
+  if (Number.isNaN(dataSizeMiB)) problems.errors.push(`GHCP_PROXY_DATA_SIZE_LIMIT must be a quantity like 512Mi or 1Gi, not ${dataSizeLimit}`);
+  else if (diagnosticsEnabled && !sharedDiagnostics && Number.isFinite(perInstanceMiB) && dataSizeMiB < perInstanceMiB + 64) {
+    // 诊断写满（MAX_FILES × MAX_FILE_MB）时超过 sizeLimit，kubelet 会驱逐 Pod。
+    problems.warnings.push(`GHCP_PROXY_DATA_SIZE_LIMIT=${dataSizeLimit} leaves no headroom over the diagnostics cap (${maxFiles} × ${maxFileMiB} MiB): the pod is evicted when it fills up`);
+  }
+  let diagnosticsStorage;
+  if (sharedDiagnostics) {
+    const account = env.GHCP_DIAGNOSTICS_STORAGE_ACCOUNT || '';
+    const share = env.GHCP_DIAGNOSTICS_SHARE_NAME || '';
+    const quota = Number(env.GHCP_DIAGNOSTICS_SHARE_QUOTA_GIB || 0);
+    if (!account || !share || !(quota >= 32)) {
+      problems.errors.push('GHCP_PROXY_SHARED_DIAGNOSTICS=true but the storage outputs (GHCP_DIAGNOSTICS_STORAGE_ACCOUNT, GHCP_DIAGNOSTICS_SHARE_NAME, GHCP_DIAGNOSTICS_SHARE_QUOTA_GIB) are missing: run azd provision first');
+    } else if (!/^[a-z0-9]{3,24}$/.test(account) || !/^[a-z0-9](?!.*--)[a-z0-9-]{1,61}[a-z0-9]$/.test(share)) {
+      problems.errors.push(`unexpected diagnostics storage account / share name: ${account} / ${share}`);
+    }
+    const resourceGroup = requireValue(env, 'AZURE_RESOURCE_GROUP', problems);
+    diagnosticsStorage = { account, share, quota, resourceGroup, volume: `${DIAGNOSTICS_COMPONENT_NAME}-${namespace}` };
+    if (!diagnosticsEnabled) {
+      problems.warnings.push('GHCP_PROXY_SHARED_DIAGNOSTICS=true but GHCP_PROXY_ERROR_DIAGNOSTICS is not true: the share is mounted but nothing is collected');
+    }
+    // 每次滚动更新换新 Pod 名，旧实例的子目录留在共享里（Clear 只隐藏，不删除）：至少容纳两代副本。
+    if (quota >= 32 && Number.isFinite(perInstanceMiB) && quota * 1024 < perInstanceMiB * replicas * 2) {
+      problems.warnings.push(`GHCP_PROXY_DIAGNOSTICS_SHARE_GB=${quota} is below 2 × ${replicas} replicas × ${perInstanceMiB} MiB: old pods' directories can fill the share (README section 10.1)`);
+    }
+  } else if (diagnosticsEnabled && replicas >= 2) {
+    problems.warnings.push(`Proxy error diagnostics are kept per pod: with ${replicas} replicas Console lists only the pod that answers each request. Set GHCP_PROXY_SHARED_DIAGNOSTICS=true and run azd provision (README section 10.1)`);
   }
 
   // ---- 多企业 registry（可选）：default 仍由环境变量定义，文件只列新增企业 ----
@@ -403,6 +480,8 @@ export function renderOverlay(env, outDir, options = {}) {
   if (enableNetworkPolicy) components.push(rel(path.join(k8s, 'components', 'network-policy')));
   if (mysqlMode === 'dba-schema') components.push(rel(path.join(k8s, 'components', 'mysql-dba-schema')));
   if (proxyIlb) components.push(rel(path.join(k8s, 'components', 'azure-proxy-ilb')));
+  // 必须在 azure-aks 之后：azure-aks 的 PVC 补丁断言 ReadWriteOnce。
+  if (diagnosticsStorage) components.push(rel(path.join(k8s, 'components', 'azure-shared-diagnostics')));
   const resources = [rel(path.join(k8s, 'overlays', hosting === 'ghe.com' ? 'ghe-com' : 'github-com'))];
   if (enableNetworkPolicy) resources.push('network-policy-azure.yaml');
 
@@ -442,6 +521,12 @@ export function renderOverlay(env, outDir, options = {}) {
     ...SPC_NAMES.map(spcPatch),
   ];
   if (proxyIlb) patches.push(ilbPatch('ghcp-proxy-ilb', proxyIlbIp, proxyIlbSources));
+  patches.push({
+    apiVersion: 'apps/v1',
+    kind: 'Deployment',
+    metadata: { name: 'ghcp-proxy' },
+    spec: { template: { spec: { volumes: [{ name: 'data', emptyDir: { sizeLimit: dataSizeLimit } }] } } },
+  });
   // registry 以 ConfigMap 只读挂载到 Proxy、SSO、Login（kustomize 生成带内容哈希的名字：registry 变化即滚动重启三者）；
   // 每个企业的机密按读取方挂载：SSO 只拿 sso.*，Proxy 只拿 modelsAdmin.copilotToken，Login 不拿任何机密。
   const enterpriseClasses = { proxy: [], sso: [] };
@@ -519,6 +604,27 @@ export function renderOverlay(env, outDir, options = {}) {
         { op: 'test', path: '/spec/ingress/0/from/0/podSelector/matchLabels/app.kubernetes.io~1name', value: 'REPLACE_LITELLM_APP_LABEL' },
         { op: 'replace', path: '/spec/ingress/0/from/0/podSelector', value: { matchLabels: { [labelKey]: labelValue ?? '' } } },
       ]),
+    });
+  }
+  if (diagnosticsStorage) {
+    // PV 是集群级对象：名字带上 namespace，同一集群部署多套时不冲突。`test` 保证组件没变。
+    const { account, share, quota, resourceGroup, volume } = diagnosticsStorage;
+    kustomization.patches.push({
+      target: { kind: 'PersistentVolume', name: DIAGNOSTICS_COMPONENT_NAME },
+      patch: json([
+        { op: 'test', path: '/spec/claimRef/namespace', value: 'REPLACE_NAMESPACE' },
+        { op: 'replace', path: '/metadata/name', value: volume },
+        { op: 'replace', path: '/spec/capacity/storage', value: `${quota}Gi` },
+        { op: 'replace', path: '/spec/claimRef/namespace', value: namespace },
+        { op: 'replace', path: '/spec/csi/volumeHandle', value: `${resourceGroup}#${account}#${share}` },
+        { op: 'replace', path: '/spec/csi/volumeAttributes/resourceGroup', value: resourceGroup },
+        { op: 'replace', path: '/spec/csi/volumeAttributes/storageAccount', value: account },
+        { op: 'replace', path: '/spec/csi/volumeAttributes/shareName', value: share },
+      ]),
+    });
+    kustomization.patches.push({
+      target: { kind: 'PersistentVolumeClaim', name: DIAGNOSTICS_COMPONENT_NAME },
+      patch: json([{ op: 'replace', path: '/spec/volumeName', value: volume }]),
     });
   }
   if (multiEnterprise) {
@@ -615,6 +721,13 @@ export function renderOverlay(env, outDir, options = {}) {
     ssoPublicBaseUrl,
     consolePublicBaseUrl: consolePublicBaseUrl || `(internal) http://${consoleIlbIp}:7004`,
     proxyReplicas: replicas,
+    proxyErrorDiagnostics: {
+      enabled: diagnosticsEnabled,
+      storage: diagnosticsStorage
+        ? `shared: Azure Files ${diagnosticsStorage.account}/${diagnosticsStorage.share} (${diagnosticsStorage.quota} GiB) at ${DIAGNOSTICS_DIR}`
+        : `per pod: emptyDir ${DIAGNOSTICS_DIR}`,
+      dataVolumeSizeLimit: dataSizeLimit,
+    },
     proxyInternalLoadBalancer: proxyIlb ? `http://${proxyIlbIp}:3000` : '(none)',
     proxyPublicHost: publicProxyHost || '(not published)',
     mysql: { host: mysqlFqdn, database: mysqlDatabase, mode: mysqlMode },

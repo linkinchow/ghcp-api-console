@@ -20,7 +20,8 @@ deploy/azure/
 │   ├── bicepconfig.json         严格的 linter 规则
 │   └── modules/                 network、subnet、private-dns-zone、private-endpoint、log-analytics、aks、aks-existing、
 │                                managed-prometheus、workload-identity、user-assigned-identity、role-assignments、
-│                                subnet-role-assignment、acr、key-vault、key-vault-secret、mysql、waf-policy、app-gateway
+│                                subnet-role-assignment、acr、key-vault、key-vault-secret、mysql、waf-policy、app-gateway、
+│                                diagnostics-storage（可选：Proxy 错误诊断的共享 Azure Files NFS，第 10.1 节）
 ├── hooks/                       PowerShell 7：preprovision、postprovision、deploy-app、predown、Set-GhcpSecret、Restore-GhcpData、common
 ├── scripts/render-overlay.mjs   按 azd 环境生成本环境的私有 overlay（.generated/<环境>/，不入库）
 ├── scripts/enterprise-registry.mjs  多企业 registry 的 Key Vault / 挂载约定与校验（第 8.6 节）
@@ -33,6 +34,7 @@ deploy/azure/
 deploy/kubernetes/
 ├── components/azure-aks/        AKS 适配组件（ACR、Key Vault CSI、MySQL CA、StorageClass、内部负载均衡）
 ├── components/azure-proxy-ilb/  可选：Proxy 内部负载均衡（LiteLLM 在另一个集群时）
+├── components/azure-shared-diagnostics/  可选：Proxy 错误诊断放到所有副本共享的 Azure Files NFS（第 10.1 节）
 ├── overlays/azure-aks/          github-com + azure-aks 的模板 overlay（不用 azd 时使用）
 └── azure-aks.test.mjs           AKS overlay 的静态检查
 ```
@@ -116,7 +118,7 @@ done
 | `GHCP_CONFIG_APPROVED` | 未设置 | 核对第 4 步打印的摘要后设为 `true`，才会部署应用（对应 base 的 `GHCP_CONFIG_APPROVED` 门禁） |
 | `GHCP_PROXY_REPLICAS` | `2` | Proxy 副本数（2–20）。连接数约 `(副本数 + 1) × 10`，须小于 MySQL `max_connections` |
 | `GHCP_NAMESPACE` | `ghcp` | 应用的 namespace，绑定在 Workload Identity 的联合凭据上，部署后不要更改 |
-| `GHCP_RESOURCE_SUFFIX` / `GHCP_NAME_OVERRIDES` / `GHCP_TAGS` | 空 / `{}` / `{}` | 资源名后缀（例如地域代码）；直接指定资源名（`resourceGroup`、`vnet`、`aks`、`acr`、`keyVault`、`mysql`）；按客户规范的标签 |
+| `GHCP_RESOURCE_SUFFIX` / `GHCP_NAME_OVERRIDES` / `GHCP_TAGS` | 空 / `{}` / `{}` | 资源名后缀（例如地域代码）；直接指定资源名（`resourceGroup`、`vnet`、`aks`、`acr`、`keyVault`、`mysql`、`diagnosticsStorage`）；按客户规范的标签 |
 
 ### 3.2 网络
 
@@ -128,7 +130,7 @@ done
 | `GHCP_INTERNAL_LB_IPS` | `{}` | 内部负载均衡固定 IP `{ "sso", "console", "proxy" }`；默认 ILB 子网的 `.4`、`.5`、`.6` |
 | `GHCP_CREATE_NAT_GATEWAY` / `GHCP_EXISTING_NAT_GATEWAY_ID` / `GHCP_NAT_IDLE_TIMEOUT_MINUTES` | `true` / 空 / `15` | NAT Gateway |
 | `GHCP_EXISTING_VNET_NAME` / `GHCP_EXISTING_VNET_RESOURCE_GROUP` / `GHCP_EXISTING_SUBNET_NAMES` | 空 | 复用已有 VNet（第 9 节） |
-| `GHCP_EXISTING_PRIVATE_DNS_ZONE_IDS` | `{}` | 复用已有私有 DNS 区域 `{ "acr", "keyVault", "mysql" }`（资源 ID） |
+| `GHCP_EXISTING_PRIVATE_DNS_ZONE_IDS` | `{}` | 复用已有私有 DNS 区域 `{ "acr", "keyVault", "mysql", "file" }`（资源 ID；`file` 即 `privatelink.file.core.windows.net`，只在共享诊断打开时使用） |
 | `GHCP_INTERNAL_ALLOWED_CIDRS` | VNet 地址空间 | SSO / Console 内部负载均衡与 NetworkPolicy 放行的管理网段（逗号分隔，例如 VPN 地址池） |
 
 ### 3.3 AKS
@@ -186,6 +188,20 @@ done
 ### 3.6 公网访问开关
 
 `GHCP_PUBLIC_ACCESS`（JSON，默认 `{"sso":false,"console":false,"litellm":false,"allowedSourceCidrs":[]}`），以及 `GHCP_APPGW_MIN_CAPACITY` / `GHCP_APPGW_MAX_CAPACITY`（`1` / `4`）、`GHCP_APPGW_IDLE_TIMEOUT_MINUTES`（`15`）。见第 7 节。
+
+### 3.7 Proxy 错误诊断与数据卷
+
+“是否收集诊断”和“诊断放在哪里”是两个独立的显式开关（第 10.1 节）。
+
+| 环境变量 | 默认 | 进入 | 说明 |
+| --- | --- | --- | --- |
+| `GHCP_PROXY_ERROR_DIAGNOSTICS` | 未设置 = `false` | 渲染 | 写入 `PROXY_ERROR_DIAGNOSTICS_ENABLED`（base 默认 `false`；代码自身默认 `true`）。未设置时沿用 `GHCP_PROXY_CONFIG_OVERRIDES` 中的 `PROXY_ERROR_DIAGNOSTICS_ENABLED`（旧环境的写法），两者都设置且不一致时报错。诊断默认脱敏（`PROXY_ERROR_DIAGNOSTICS_REDACT=true`） |
+| `GHCP_PROXY_SHARED_DIAGNOSTICS` | `false` | Bicep + 渲染 | `true`：创建诊断存储账户（Azure Files NFS 4.1、SSD、私有终结点），所有 Proxy 副本挂载同一个共享，Console 看到全部副本的诊断。`false`：每个 Pod 自己的 emptyDir（多副本时 Console 只看到响应它的那个 Pod）。改动后先 `azd provision` 再部署 |
+| `GHCP_PROXY_DIAGNOSTICS_SHARE_GB` | `32` | Bicep | 共享的预置容量（GiB，32–1024）。SSD Provisioned v2 按预置容量计费，最小 32；可以随时调大 |
+| `GHCP_DIAGNOSTICS_STORAGE_SKU_NAME` | 自动 | Bicep | 有可用区时 `PremiumV2_ZRS`，否则 `PremiumV2_LRS`（NFS 只在 SSD 上提供） |
+| `GHCP_PROXY_DATA_SIZE_LIMIT` | `1Gi` | 渲染 | Proxy `data` emptyDir 的 `sizeLimit`（`Mi` / `Gi`）。base 为 `256Mi`，与诊断默认上限 250 MiB 几乎相等，写满时 Pod 会被驱逐 |
+
+`PROXY_ERROR_DIAGNOSTICS_SHARED`、`PROXY_INSTANCE_ID`、`PROXY_ERROR_DIAGNOSTICS_DIR` 由部署决定，写在 `GHCP_PROXY_CONFIG_OVERRIDES` 中会被拒绝。
 
 ## 4. 部署步骤
 
@@ -362,6 +378,7 @@ done
 - Proxy：`azd env set GHCP_PROXY_REPLICAS <n>` 后 `pwsh ./hooks/deploy-app.ps1`。核对 MySQL `max_connections`（`(n + 1) × MYSQL_CONNECTION_LIMIT`）。
 - 节点：user 池自动伸缩（`GHCP_USER_NODE_MIN_COUNT` / `MAX_COUNT`）。
 - SSO、Login、Console 只能 1 个副本（SQLite / JSON 文件）。
+- Proxy 多于 1 个副本且收集错误诊断时，打开共享诊断（第 10.1 节），否则 Console 只看到其中一个 Pod 的诊断。
 
 ### 8.3 备份
 
@@ -537,6 +554,104 @@ az aks update --resource-group <rg> --name <集群> --enable-secret-rotation --s
 | 节点池 | 跨三个可用区 | user 池最少 2 个节点，自动伸缩 |
 | App GW | 跨可用区、自动伸缩（最小实例数可调） | — |
 | NAT Gateway | Standard 为非可用区资源 | 需要区域级冗余时评估 StandardV2（以官方文档为准） |
+| Proxy 错误诊断 | 默认每个 Pod 的 emptyDir；可选 ZRS 的 Azure Files NFS 共享 | 见第 10.1 节 |
+
+### 10.1 Proxy 错误诊断：每个 Pod 还是共享存储
+
+**问题**：诊断（`PROXY_ERROR_DIAGNOSTICS_DIR=/data/error-diagnostics`）默认写在每个 Proxy Pod 自己的 emptyDir 里。Console 的每次请求经 Service 落到某一个 Pod，只能看到那个 Pod 的诊断；Clear 也只清那一个 Pod。Pod 重建后诊断丢失。
+
+**做法**（`GHCP_PROXY_SHARED_DIAGNOSTICS=true`）：
+
+- Bicep 创建：
+  - SSD 存储账户（`FileStorage`，`PremiumV2_ZRS`，Provisioned v2）；
+  - NFS 4.1 共享 `ghcp-proxy-diagnostics`，预置容量 `GHCP_PROXY_DIAGNOSTICS_SHARE_GB`，最小 32 GiB；
+  - 私有终结点（`file`）和 `privatelink.file.core.windows.net` 区域（或复用 `GHCP_EXISTING_PRIVATE_DNS_ZONE_IDS.file`）。
+- 存储账户的安全设置：
+  - 关闭公网访问；
+  - 关闭共享密钥（NFS 不用密钥）；
+  - 要求 NFS 传输加密；
+  - 开启 7 天共享软删除。
+- 渲染脚本加入 `components/azure-shared-diagnostics`：
+  - 静态 PV + RWX PVC 挂载到每个 Proxy Pod 的 `/data/error-diagnostics`；
+  - `PROXY_ERROR_DIAGNOSTICS_SHARED=true`，`PROXY_INSTANCE_ID` 取 Pod 名（downward API）；
+  - 每个 Pod 只写 `instances/<Pod 名>/`，列表与详情读取全部子目录；
+  - Clear 写共享的截止时间，任何副本处理的 Clear 都对所有副本生效。
+- 是否收集仍由 `GHCP_PROXY_ERROR_DIAGNOSTICS` 决定。打开共享但不收集时渲染给出警告；收集、多副本、不共享时也给出警告。
+
+**选型**：
+
+| 方案 | 结论 |
+| --- | --- |
+| Azure Disk（含 Premium SSD v2） | 不可行：块存储，ReadWriteOnce，同一时刻只能挂到一个节点；Premium SSD v2 只有可用区内 LRS。两个分布在不同节点、不同可用区的 Pod 不能共享 |
+| Azure Files SMB（账户密钥） | 不选。SMB 账户密钥挂载依赖存储账户的“共享密钥访问”。许多企业订阅用 Azure Policy 强制关闭它（测试订阅的 `StorageAccount_DisableLocalAuth_Modify` 在创建时把 `allowSharedKeyAccess` 改成 `false`，挂载报 `mount error(13): Permission denied`）。SMB 的托管标识 / 工作负载标识挂载在 AKS 上仍是预览，2026-10 的托管驱动 v1.35.10 还出现过这两种挂载都失败的回归。另外密钥要经 Key Vault 同步给 CSI 驱动，首次挂载要等 Secret 出现 |
+| **Azure Files NFS 4.1，SSD Provisioned v2 ZRS**（采用） | 不用密钥，访问靠私有终结点，与“禁用本地认证”类策略兼容；有真正的 POSIX 属主与语义；ZRS 共享不绑定可用区。只有 SSD 支持 NFS：Provisioned v2 最小 32 GiB（基线 3,000 IOPS、100 MiB/s 包含在内），零售价约 $0.18/GiB·月（australiaeast）/ $0.16（malaysiawest），32 GiB 约 $5–6/月。旧的 Premium v1 最小 100 GiB（约 $22–24/月） |
+| 动态供应（StorageClass `networkEndpointType: privateEndpoint`） | 不选：CSI 驱动在节点资源组里另建存储账户、私有终结点和 `privatelink.file` 区域并链接到 VNet，脱离 IaC；VNet 已链接同名区域（与 LiteLLM 等共用 VNet）时链接会失败；删除 PVC 会连同共享一起删除。改为 Bicep 创建 + 静态 PV（回收策略 `Retain`） |
+
+**挂载与权限**：
+
+- 传输加密：PV 设 `encryptInTransit: "true"`，节点上的 CSI 驱动经 AzNFS（stunnel）建立 TLS 隧道，挂载源显示为 `127.0.0.1:/<账户>/<共享>`。存储账户要求 NFS 传输加密，不加密的挂载会被拒绝。HTTPS-only 保持开启。
+- 属主：共享为 `NoRootSquash`，驱动挂载后以 root 把挂载点改为 Pod 的 fsGroup（Proxy 为 1000）和 `mountPermissions: "0770"`（实测 `root:1000 2770`）。Proxy 以 `1000:1000` 运行，新建的目录和文件属于 `1000:1000`。只有 Proxy Pod 挂载这个共享。
+- 使用驱动默认的 `hard` 挂载，不用 `soft`。实测（见下面“共享不可达时”）`soft` 在 TLS 隧道下不生效；不加密时也要约 300 秒才放弃，还需要关闭传输加密。
+- `actimeo=1`：别的副本新写的诊断与 Clear 最多约 1 秒后可见。
+- Proxy 只用到追加写、`stat`、读、按序号重命名轮换，以及“写临时文件再 rename 覆盖”的截止时间文件，不用文件锁和硬链接。共享模式下每个 Pod 只改自己的子目录，跨 Pod 的写入只有截止时间文件。
+
+**网络**：
+
+- 挂载由节点上的 Azure Files CSI 驱动发起（主机网络，NFS TCP 2049 到私有终结点），不是 Pod 流量，所以 NetworkPolicy 不需要为 Proxy 放行。私有终结点子网的 NSG（本模板新建时没有规则）需要允许 AKS 子网访问。
+- 节点必须能解析 `<账户>.file.core.windows.net` 到私有 IP：VNet 使用自定义 DNS 时，像 MySQL / Key Vault 一样配置对 `privatelink.file.core.windows.net` 的转发。
+
+**共享不可达时（故障注入实测，2026-12-01）**：
+
+在一个节点上丢弃发往存储私有终结点的包，模拟共享不可达：
+
+| 挂载 | 上游出错的请求（要写诊断） | 恢复连通后 |
+| --- | --- | --- |
+| TLS 隧道 + `hard`（采用） | 一直挂住，直到共享恢复（测试中超过 180 秒） | 几秒内自动完成，诊断完整写入 |
+| TLS 隧道 + `soft,timeo=50,retrans=1` | 同样一直挂住（约 13 分钟，直到恢复）：NFS 客户端连的是本机 stunnel，这段连接一直正常 | 约 1 秒内自动完成 |
+| 不加密 + `soft,timeo=50,retrans=1` | 约 300 秒后 `EIO`，Proxy 记日志后照常响应；排在后面的请求还要等（写入串行，实测 140 秒） | 正常 |
+
+其他请求不受影响：
+- 共享不可达期间，成功的请求（不写诊断）正常返回（实测 107 ms）。
+- Proxy 保持 Ready、不重启。
+
+原因：Proxy 在请求路径上等待诊断写入完成（`recordHttpFailure` 先写后返回）。挂载参数解决不了，根本解法在 Proxy 代码，例如给写入设上限、超时后不阻塞响应。共享出问题时可以：
+- 关闭开关（见下），Proxy 滚动回 emptyDir；
+- 或者先把 `GHCP_PROXY_ERROR_DIAGNOSTICS` 设为 `false` 停止收集。
+
+建议对存储账户与私有终结点做可用性监控。
+
+**运行影响与限制**：
+
+- **Proxy Pod 的启动依赖这个共享**：kubelet 挂不上卷（存储账户、私有终结点或 DNS 故障）时，新 Pod 不会启动。已运行的 Pod 不受影响，写诊断失败只记录日志，不影响请求。滚动更新、节点故障后的重建会受影响。这是为“看到全部副本的诊断”付出的代价；共享不可用又必须扩容 / 重建 Proxy 时，临时关闭开关（见下）。
+- 每个 Pod 最多写 `PROXY_ERROR_DIAGNOSTICS_MAX_FILES × PROXY_ERROR_DIAGNOSTICS_MAX_FILE_MB`（默认 5 × 50 MiB）。Pod 名随每次滚动更新变化，**旧 Pod 的子目录留在共享里**：
+  - Clear 只删除处理请求的 Pod 自己的文件，其余的按截止时间隐藏，不删除；
+  - 渲染脚本在容量小于“2 × 副本数 × 单 Pod 上限”时警告；
+  - 需要真正删除旧数据（例如诊断含敏感内容）时，在任一 Proxy Pod 中删除不属于当前 Pod 的目录（已在测试环境验证）：
+
+  ```powershell
+  kubectl --kubeconfig <kubeconfig> --context <context> -n ghcp exec deploy/ghcp-proxy -c proxy -- node -e "const fs=require('fs'),p='/data/error-diagnostics/instances',keep=process.argv.slice(1);for(const d of fs.readdirSync(p))if(!keep.includes(d))fs.rmSync(p+'/'+d,{recursive:true,force:true})" <当前 Pod 名 1> <当前 Pod 名 2>
+  ```
+
+- 共享上的数据在 Pod 重建、PVC / PV 删除后都保留，直到 Clear、上面的清理或删除存储账户。
+
+**关闭 / 回滚**：
+
+1. `azd env set GHCP_PROXY_SHARED_DIAGNOSTICS false`，执行 `azd provision`（或只执行 `pwsh ./hooks/deploy-app.ps1`）。Proxy 滚动回 emptyDir。
+2. `deploy-app.ps1` 在滚动完成后删除 PVC 与 PV。
+3. Bicep 是增量部署，存储账户、共享和私有终结点都不会被删除。确认不再需要后手工删除：
+
+   ```powershell
+   az storage account delete -g <资源组> -n <存储账户> --subscription <订阅>
+   ```
+
+   私有终结点 `pe-<存储账户>-file` 也要删除；`privatelink.file` 区域没有别的终结点使用时一并删除。
+4. 重新打开时沿用同一个存储账户和共享，旧数据仍在（已在测试环境验证）。
+
+**节点临时盘（`GHCP_PROXY_DATA_SIZE_LIMIT`）**：
+
+- emptyDir 在节点的 OS 盘上。本模板的节点（`Standard_D2s_v5` / `D4s_v5`）没有临时盘，OS 盘为 128 GiB 托管盘。
+- `sizeLimit` 是驱逐阈值，不预留空间；`1Gi` 对节点没有压力。
+- 共享模式下诊断不再写 emptyDir，`data` 卷基本为空。
 
 ## 11. 成本驱动（量级，以 Azure 价格计算器为准）
 
@@ -550,6 +665,7 @@ az aks update --resource-group <rg> --name <集群> --enable-secret-rotation --s
 | Log Analytics | 采集量（容器日志、审计日志） | `GHCP_LOG_DAILY_QUOTA_GB`、关闭审计日志、缩短保留期 |
 | 托管 Prometheus / Grafana | 采样量、Grafana 实例 | 默认关闭 |
 | Key Vault、私有终结点、私有 DNS、磁盘 | 每个私有终结点按小时与流量；ZRS 盘比 LRS 略贵 | — |
+| 诊断共享（可选） | SSD Provisioned v2 ZRS 按预置容量（最小 32 GiB，约 $5–6/月，基线 IOPS / 吞吐包含在内）+ 一个私有终结点（约 $7–8/月） | 不需要跨副本查看诊断时保持关闭 |
 
 账号池本身的主要成本在 GitHub Copilot 席位（每个池账号占一个席位，包括空闲账号），不在 Azure。
 
@@ -568,6 +684,7 @@ az aks update --resource-group <rg> --name <集群> --enable-secret-rotation --s
 | MySQL 账号初始化 | `azure.test.mjs` | 通过：语法；两种方式的授权；密码只作为绑定参数；输入校验 |
 | PowerShell hooks | `azure.test.mjs`（有 pwsh 时） | 语法解析；每条 az 命令都经 `Invoke-Az`（追加 `--subscription`），kubectl 都显式带 kubeconfig |
 | 仓库卫生 | `azure.test.mjs` | 没有订阅 / 租户 / 对象 ID（只有内置角色定义 ID 和全零示例）、公网 IP、真实主机名、本机路径、私钥或令牌 |
+| 共享诊断（离线） | `azure.test.mjs`、`azure-aks.test.mjs` | 通过：开关默认关闭，存储账户、DNS 区域、私有终结点都带条件；FileStorage、关闭公网与共享密钥、NFS 必须传输加密、`NoRootSquash`、软删除，模板中没有任何账户密钥。渲染后静态 PV（NFS、`encryptInTransit`、RWX、Retain、名字带 namespace、默认 `hard` 挂载、没有 `nodeStageSecretRef`）与 PVC 绑定，Proxy 挂载点等于 `PROXY_ERROR_DIAGNOSTICS_DIR`，`PROXY_INSTANCE_ID` 来自 Pod 名，没有额外的 SecretProviderClass 和 NetworkPolicy 放行，其余四个 PVC 仍是 Azure Disk。诊断开关显式写出，与旧的 overrides 冲突、部署管理的键、缺少存储输出、容量 / `data` 卷过小都能识别。`data` 卷在 AKS 上为 `1Gi`，base 不变 |
 | 既有检查 | `node --test deploy/kubernetes/package.test.mjs` | 通过（13 项，未改动） |
 
 **已在 Azure 上执行（2026-10，测试订阅，australiaeast）**：`azd up` 从零部署，四个服务为 r3 镜像。GitHub / GHE.com / Copilot 由集群内 mock 代替（default 与 3 个 GHE.com 企业），不连接真实 GitHub、不调用模型；Login 是真实的 Chromium 登录（经 mock 的 GHE.com 页面与本部署的 SSO SAML）。
@@ -588,6 +705,7 @@ az aks update --resource-group <rg> --name <集群> --enable-secret-rotation --s
 | 来源限制 | 允许列表之外的来源（AKS 的 NAT 出口、互联网扫描）对两个对外主机名均为 403；未配置的主机名 404 |
 | 长请求（经 App GW，`POOL_INFERENCE_TIMEOUT_SECONDS=600`） | SSE 300 秒与 550 秒：200，最大分块间隔 0.25 秒（响应不缓冲）。非流式 300 秒无输出：200（修复内部负载均衡空闲超时之后，见下表）。**r3 下非流式 550 秒无输出：Proxy 在 300 秒返回 502**——Proxy 用 Node 内置 fetch 调上游，其默认响应头超时为 300 秒，与 App GW 无关；r4 已修复，见下一行 |
 | r4（`multi-ea1a29e-amd64-r4`）复测 | 按 digest 导入 ACR，postprovision 重新渲染，四个服务滚动升级到 r4。550 秒无输出的非流式请求（在 Proxy Pod 内经回环地址发出，上游为 northwind mock）：200，550.2 秒；同时的 SSE 550 秒：200，2203 个分块，最大间隔 0.25 秒；Proxy 日志没有上游失败。此时 Proxy 已不再对外，App GW 路径的 550 秒请求没有重测（300 秒的已在修复内部负载均衡空闲超时后通过） |
+| 共享诊断（2026-12-01，NFS） | 另一套从零部署的测试环境，`GHCP_PROXY_SHARED_DIAGNOSTICS=true` 后 `azd provision`：新建 SSD 存储账户（`PremiumV2_ZRS`，公网与共享密钥关闭，NFS 必须传输加密）、32 GiB NFS 共享（基线 3,032 IOPS / 129 MiB/s）、私有终结点与 `privatelink.file` 区域，其余资源不变。两个 Proxy 在可用区 1、2 的不同节点上，经 AzNFS TLS 隧道一次挂载成功，滚动更新约 1 分钟、无中断；共享根目录 `root:1000 2770`，文件 `1000:1000`。上游错误由 mock 产生（不连真实 GitHub）。每个 Pod 写自己的 `instances/<Pod 名>/`，**任一 Pod 都列出并能打开两个 Pod 的全部诊断**；经 Console 列表 12 次结果一致，6 条诊断各打开 6 次均为 200。**经 Console 的 Clear 对两个 Pod 同时生效**（两次，第二次在 NFS 上 rename 覆盖截止时间文件），之后新产生的诊断正常可见。滚动重启换 Pod 后诊断保留；旧 Pod 目录清理命令只删除旧目录。关闭开关后 Proxy 平滑回到 emptyDir、删除 PVC / PV；重新打开后原有诊断仍在。故障注入（节点上丢弃发往私有终结点的包）：上游出错的请求在共享不可达期间挂住、恢复后自动完成；成功的请求不受影响；`soft` 无效（见第 10.1 节表格） |
 
 **部署中发现并已修复的问题**：
 
@@ -601,6 +719,8 @@ az aks update --resource-group <rg> --name <集群> --enable-secret-rotation --s
 | 改 azd 值后 ConfigMap 更新但 Pod 不重启 | 打开 Console 公网访问后 `CONSOLE_PUBLIC_BASE_URL` 不生效 | Pod 模板注解 `ghcp.azure/config-hash`（第 6 节） |
 | 单独运行 hook 脚本时读不到 Bicep 输出的整数 | `GHCP_PROXY_REPLICAS=2` 在 azd 环境中没有引号，`Import-AzdEnvironment` 只认带引号的值，渲染报缺值（`azd hooks run` 不受影响，直接运行 `deploy-app.ps1` 会失败） | 同时接受带引号与不带引号的值 |
 | Proxy 内部负载均衡的 TCP 空闲超时为 Azure 默认 4 分钟 | 经 App GW 的 300 秒非流式请求在 268 秒被重置，App GW 返回 502 | 注解 `azure-load-balancer-tcp-idle-timeout: "15"`；LiteLLM 的内部负载均衡需要同样设置（第 7 节） |
+| 诊断共享最初用 SMB + 账户密钥 | 订阅的 Azure Policy（`StorageAccount_DisableLocalAuth_Modify`）在创建时把存储账户的 `allowSharedKeyAccess` 改为 `false`，SMB 挂载 `mount error(13): Permission denied`（网络、密钥、SMB 协议设置都已排除） | 改用 NFS 4.1（不用密钥）；模板显式关闭共享密钥（第 10.1 节） |
+| 共享诊断不可达时请求挂住 | 故障注入：Proxy 在请求路径上等待诊断写入，共享不可达时上游出错的请求挂住；`soft` 在 TLS 隧道下无效，不加密时约 300 秒才放弃 | 部署层面无解，保留传输加密和默认 `hard`，写入文档；根本解法需要改 Proxy（写入不阻塞响应） |
 
 **测试订阅的成本自动化**：每天约 16:00 UTC，一个外部主体停止 AKS、MySQL 与 App GW，并把未挂载的数据盘从 `Premium_ZRS` 改为 `Standard_LRS`；改后的盘不属于任何可用区，再也挂不到可用区中的节点（Pod 停在 `FailedAttachVolume`），只能删除后重建。客户订阅有类似策略时，应把本部署的资源组与 AKS 节点资源组排除在外。
 
@@ -621,4 +741,5 @@ az aks update --resource-group <rg> --name <集群> --enable-secret-rotation --s
 - `SSO_PUBLIC_BASE_URL` 改变需要同步 GitHub SAML 设置（public-access-design.md 第 8 节）。
 - 复用 VNet / AKS 时模板在别的资源组创建资源，不能 `azd down`。
 - Proxy 的 `verify-ca` 不校验 MySQL 主机名（产品行为）。
+- 共享诊断：共享不可达时，上游出错的 Proxy 请求会挂住直到共享恢复（实测，第 10.1 节；根本解法在 Proxy 代码）；Proxy Pod 启动依赖共享可用；Clear 不删除其他 Pod 的文件，旧 Pod 的子目录需要手工清理。
 - 需要客户确认：订阅与地域、网段规划（尤其与 LiteLLM / 本地网络的重叠）、是否私有集群、MySQL SKU 与高可用、对外主机名与证书、管理员与开发者出口网段、GitHub 侧是否启用 IP 允许列表、日志保留与预算。

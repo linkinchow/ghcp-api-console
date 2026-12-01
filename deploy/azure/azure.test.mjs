@@ -277,6 +277,45 @@ test('modules: MySQL private + TLS + utf8mb4 + trigger setting; Key Vault, ACR, 
   assert.match(JSON.stringify(network.variables), /GatewayManager.*65200-65535/);
 });
 
+test('shared diagnostics storage: off by default; private SSD Azure Files NFS 4.1, TLS in transit, no account key', { skip: skipBicep }, () => {
+  const { template } = compile(path.join(infra, 'main.bicep'));
+  assert.equal(template.parameters.proxySharedDiagnostics.defaultValue, false, 'off by default: per-pod emptyDir as before');
+  assert.equal(template.parameters.proxyDiagnosticsShareQuotaGiB.defaultValue, 32, 'SSD provisioned v2 minimum');
+  assert.equal(template.parameters.proxyDiagnosticsShareQuotaGiB.minValue, 32);
+  assert.deepEqual(template.parameters.diagnosticsStorageSkuName.allowedValues, ['', 'PremiumV2_ZRS', 'PremiumV2_LRS'], 'NFS needs SSD');
+  assert.match(template.variables.effectiveDiagnosticsStorageSku, /variables\('zonal'\), 'PremiumV2_ZRS', 'PremiumV2_LRS'/, 'ZRS whenever the node pools span zones');
+  const modules = Object.values(template.resources).filter((r) => r.type === 'Microsoft.Resources/deployments');
+  const byName = (name) => modules.find((m) => m.name === name);
+  assert.equal(byName('ghcp-diagnostics-storage').condition, "[parameters('proxySharedDiagnostics')]");
+  assert.match(byName('ghcp-dns-file').condition, /parameters\('proxySharedDiagnostics'\).*existingPrivateDnsZoneIds/, 'reuses an existing privatelink.file zone');
+  assert.match(JSON.stringify(byName('ghcp-dns-file').properties.parameters.zoneName), /privatelink\.file\./);
+  for (const output of ['GHCP_PROXY_SHARED_DIAGNOSTICS', 'GHCP_DIAGNOSTICS_STORAGE_ACCOUNT', 'GHCP_DIAGNOSTICS_SHARE_NAME', 'GHCP_DIAGNOSTICS_SHARE_QUOTA_GIB']) {
+    assert.ok(template.outputs[output], output);
+  }
+  assert.doesNotMatch(JSON.stringify(template), /listKeys/, 'no account key anywhere');
+
+  const storageModule = compile(path.join(infra, 'modules', 'diagnostics-storage.bicep')).template;
+  const account = ofType(storageModule, 'Microsoft.Storage/storageAccounts')[0];
+  assert.equal(account.kind, 'FileStorage', 'NFS shares live on SSD (FileStorage) accounts');
+  assert.equal(account.properties.publicNetworkAccess, 'Disabled');
+  assert.deepEqual(account.properties.networkAcls, { defaultAction: 'Deny', bypass: 'None' });
+  assert.equal(account.properties.minimumTlsVersion, 'TLS1_2');
+  assert.equal(account.properties.supportsHttpsTrafficOnly, true);
+  assert.equal(account.properties.allowSharedKeyAccess, false, 'NFS needs no key; matches "disable local auth" policies');
+  assert.equal(account.properties.allowBlobPublicAccess, false);
+  const files = ofType(storageModule, 'Microsoft.Storage/storageAccounts/fileServices')[0].properties;
+  assert.deepEqual(files.protocolSettings, { nfs: { encryptionInTransit: { required: true } } });
+  assert.equal(files.shareDeleteRetentionPolicy.enabled, true);
+  const share = ofType(storageModule, 'Microsoft.Storage/storageAccounts/fileServices/shares')[0].properties;
+  assert.equal(share.enabledProtocols, 'NFS');
+  assert.equal(share.rootSquash, 'NoRootSquash');
+  assert.equal(share.shareQuota, "[parameters('shareQuotaGiB')]");
+  assert.equal(storageModule.parameters.shareQuotaGiB.minValue, 32);
+  assert.match(JSON.stringify(storageModule), /"groupId":\{"value":"file"\}/, 'private endpoint on the file sub-resource');
+  assert.equal(ofType(storageModule, 'Microsoft.KeyVault/vaults/secrets').length, 0, 'nothing to put in Key Vault');
+  assert.deepEqual(Object.keys(storageModule.outputs).sort(), ['id', 'name', 'shareName', 'shareQuotaGiB']);
+});
+
 // ---------------------------------------------------------------------------
 // Public access validation and the overlay renderer
 // ---------------------------------------------------------------------------
@@ -360,6 +399,14 @@ test('renderer: internal-only github.com environment renders and fills every Azu
     assert.ok(sso.spec.loadBalancerSourceRanges.includes('10.244.0.0/16'), 'Login (pod CIDR) reaches SSO through the balancer IP');
     assert.ok(!named(objects, 'Service', 'ghcp-console-ilb').spec.loadBalancerSourceRanges.includes('10.244.0.0/16'));
     assert.equal(named(objects, 'StorageClass', 'ghcp-azure-disk').parameters.skuName, 'Premium_ZRS');
+    // Diagnostics: not collected unless asked for, kept per pod, data emptyDir larger than the 256Mi of the base.
+    assert.equal(named(objects, 'ConfigMap', 'ghcp-proxy-config').data.PROXY_ERROR_DIAGNOSTICS_ENABLED, 'false');
+    const proxySpec = named(objects, 'Deployment', 'ghcp-proxy').spec.template.spec;
+    assert.deepEqual(proxySpec.volumes.find((v) => v.name === 'data').emptyDir, { sizeLimit: '1Gi' });
+    assert.ok(!proxySpec.volumes.some((v) => v.persistentVolumeClaim), 'no shared diagnostics volume by default');
+    assert.ok(!proxySpec.containers[0].env.some((e) => e.name === 'PROXY_ERROR_DIAGNOSTICS_SHARED'));
+    assert.ok(!objects.some((o) => o.kind === 'PersistentVolume'));
+    assert.deepEqual(result.summary.proxyErrorDiagnostics, { enabled: false, storage: 'per pod: emptyDir /data/error-diagnostics', dataVolumeSizeLimit: '1Gi' });
     assert.ok(named(objects, 'NetworkPolicy', 'ghcp-default-deny'), 'Cilium cluster: network policies on by default');
     assert.equal(named(objects, 'NetworkPolicy', 'ghcp-azure-proxy-mysql').spec.egress[0].to[0].ipBlock.cidr, '10.40.4.0/26');
     assert.ok(!named(objects, 'NetworkPolicy', 'ghcp-azure-login-appgw'), 'no App GW in internal mode');
@@ -472,6 +519,97 @@ test('renderer: a changed rendered value rolls only the services that read it (c
   assert.deepEqual([after.proxy, after.sso, after.login], [before.proxy, before.sso, before.login]);
 });
 
+const sharedDiagnosticsOutputs = {
+  GHCP_PROXY_SHARED_DIAGNOSTICS: 'true', GHCP_DIAGNOSTICS_STORAGE_ACCOUNT: 'stunittest000000', GHCP_DIAGNOSTICS_SHARE_NAME: 'ghcp-proxy-diagnostics',
+  GHCP_DIAGNOSTICS_SHARE_QUOTA_GIB: '32', AZURE_RESOURCE_GROUP: 'rg-unittest',
+};
+
+test('renderer: shared diagnostics mount one NFS share in every Proxy pod, with a per-pod instance ID', { skip: skipKubectl }, () => {
+  const { outDir, result } = renderInto(azdEnvironment({ ...sharedDiagnosticsOutputs, GHCP_PROXY_ERROR_DIAGNOSTICS: 'true', GHCP_PROXY_DATA_SIZE_LIMIT: '2Gi' }));
+  try {
+    assert.deepEqual(result.errors, []);
+    assert.deepEqual(result.warnings.filter((w) => /diagnostic|SHARE_GB|DATA_SIZE/i.test(w)), []);
+    writeOverlay(result, outDir);
+    const { yaml, objects } = kustomize(path.join(outDir, 'app'));
+    const leftovers = yaml.split('\n').filter((l) => l.includes('REPLACE_') && !l.includes("includes(''REPLACE_'')")
+      && !/REPLACE_(INGRESS|INTERNAL_INGRESS|LITELLM)_/.test(l));
+    assert.deepEqual(leftovers, []);
+    assert.equal(named(objects, 'ConfigMap', 'ghcp-proxy-config').data.PROXY_ERROR_DIAGNOSTICS_ENABLED, 'true');
+
+    const pv = named(objects, 'PersistentVolume', 'ghcp-proxy-diagnostics-ghcp');
+    assert.ok(pv, 'cluster-scoped PV named after the namespace');
+    assert.equal(pv.metadata.namespace, undefined);
+    assert.deepEqual(pv.spec.accessModes, ['ReadWriteMany']);
+    assert.equal(pv.spec.persistentVolumeReclaimPolicy, 'Retain');
+    assert.equal(pv.spec.storageClassName, '');
+    assert.deepEqual(pv.spec.capacity, { storage: '32Gi' });
+    assert.deepEqual(pv.spec.claimRef, { namespace: 'ghcp', name: 'ghcp-proxy-diagnostics' });
+    assert.equal(pv.spec.csi.driver, 'file.csi.azure.com');
+    assert.equal(pv.spec.csi.volumeHandle, 'rg-unittest#stunittest000000#ghcp-proxy-diagnostics');
+    assert.deepEqual(pv.spec.csi.volumeAttributes, {
+      protocol: 'nfs', resourceGroup: 'rg-unittest', storageAccount: 'stunittest000000', shareName: 'ghcp-proxy-diagnostics',
+      encryptInTransit: 'true', mountPermissions: '0770', fsGroupChangePolicy: 'OnRootMismatch',
+    });
+    assert.equal(pv.spec.csi.nodeStageSecretRef, undefined, 'NFS mounts need no account key');
+    assert.deepEqual(pv.spec.mountOptions, ['noresvport', 'actimeo=1'], 'driver default (hard): soft does not help through the TLS tunnel');
+    const pvc = named(objects, 'PersistentVolumeClaim', 'ghcp-proxy-diagnostics');
+    assert.deepEqual([pvc.spec.volumeName, pvc.spec.storageClassName, pvc.spec.accessModes[0]], ['ghcp-proxy-diagnostics-ghcp', '', 'ReadWriteMany']);
+    for (const claim of objects.filter((o) => o.kind === 'PersistentVolumeClaim' && o !== pvc)) {
+      assert.equal(claim.spec.storageClassName, 'ghcp-azure-disk', `${claim.metadata.name} keeps the Azure Disk class`);
+    }
+
+    assert.equal(objects.filter((o) => o.kind === 'SecretProviderClass').length, 4, 'no extra Key Vault class for the share');
+
+    const spec = named(objects, 'Deployment', 'ghcp-proxy').spec.template.spec;
+    const proxy = spec.containers.find((c) => c.name === 'proxy');
+    const env = Object.fromEntries(proxy.env.map((e) => [e.name, e.value ?? e.valueFrom]));
+    assert.equal(env.PROXY_ERROR_DIAGNOSTICS_SHARED, 'true');
+    assert.deepEqual(env.PROXY_INSTANCE_ID, { fieldRef: { fieldPath: 'metadata.name' } }, 'instance ID = pod name (downward API)');
+    const configDir = named(objects, 'ConfigMap', 'ghcp-proxy-config').data.PROXY_ERROR_DIAGNOSTICS_DIR;
+    assert.deepEqual(proxy.volumeMounts.find((m) => m.name === 'diagnostics'), { name: 'diagnostics', mountPath: configDir });
+    assert.deepEqual(spec.volumes.find((v) => v.name === 'diagnostics').persistentVolumeClaim, { claimName: 'ghcp-proxy-diagnostics' });
+    assert.deepEqual(spec.volumes.find((v) => v.name === 'data').emptyDir, { sizeLimit: '2Gi' });
+    assert.equal(spec.securityContext.runAsUser, 1000);
+    assert.equal(spec.securityContext.fsGroup, 1000, 'the driver sets the share root group to the pod fsGroup');
+    assert.ok(proxy.securityContext.readOnlyRootFilesystem);
+    // The mount is made by the node, not the pod: no extra egress (2049) is opened for Proxy.
+    assert.doesNotMatch(JSON.stringify(objects.filter((o) => o.kind === 'NetworkPolicy')), /"port":(2049|445)/);
+    assert.match(result.summary.proxyErrorDiagnostics.storage, /^shared: Azure Files stunittest000000\/ghcp-proxy-diagnostics \(32 GiB\)/);
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('renderer: diagnostics switches are explicit and checked against overrides, outputs and sizes', () => {
+  const render = (overrides) => renderOverlay(azdEnvironment(overrides), path.join(os.tmpdir(), 'unused'));
+  const proxyConfig = (result) => JSON.parse(result.files[Object.keys(result.files).find((f) => result.files[f].includes('"ghcp-proxy-config"'))].replace(/^#.*\n/, '')).data;
+  // An existing override keeps working when the new variable is not set.
+  const legacy = render({ GHCP_PROXY_CONFIG_OVERRIDES: '{"PROXY_ERROR_DIAGNOSTICS_ENABLED":"true"}', GHCP_PROXY_REPLICAS: '2' });
+  assert.deepEqual(legacy.errors, []);
+  assert.equal(proxyConfig(legacy).PROXY_ERROR_DIAGNOSTICS_ENABLED, 'true');
+  assert.ok(legacy.warnings.some((w) => /kept per pod: with 2 replicas Console lists only the pod that answers/.test(w)));
+  const conflict = render({ GHCP_PROXY_ERROR_DIAGNOSTICS: 'false', GHCP_PROXY_CONFIG_OVERRIDES: '{"PROXY_ERROR_DIAGNOSTICS_ENABLED":"true"}' });
+  assert.ok(conflict.errors.some((e) => /disagree/.test(e)));
+  assert.ok(render({ GHCP_PROXY_ERROR_DIAGNOSTICS: 'maybe' }).errors.some((e) => /must be true or false/.test(e)));
+  for (const key of ['PROXY_ERROR_DIAGNOSTICS_SHARED', 'PROXY_INSTANCE_ID', 'PROXY_ERROR_DIAGNOSTICS_DIR']) {
+    assert.ok(render({ GHCP_PROXY_CONFIG_OVERRIDES: JSON.stringify({ [key]: 'x' }) }).errors.some((e) => e.includes(`${key} is set by the deployment`)), key);
+  }
+  // The switch without provisioned storage cannot render.
+  const unprovisioned = render({ GHCP_PROXY_SHARED_DIAGNOSTICS: 'true' });
+  assert.ok(unprovisioned.errors.some((e) => /storage outputs .* are missing: run azd provision first/.test(e)));
+  // Storage without collection, a share too small for two generations of pods, a data volume without headroom.
+  const idle = render({ ...sharedDiagnosticsOutputs });
+  assert.ok(idle.warnings.some((w) => /the share is mounted but nothing is collected/.test(w)));
+  const small = render({ ...sharedDiagnosticsOutputs, GHCP_PROXY_ERROR_DIAGNOSTICS: 'true',
+    GHCP_PROXY_CONFIG_OVERRIDES: '{"PROXY_ERROR_DIAGNOSTICS_MAX_FILE_MB":"2000"}' });
+  assert.ok(small.warnings.some((w) => /old pods' directories can fill the share/.test(w)));
+  assert.ok(render({ ...sharedDiagnosticsOutputs, GHCP_DIAGNOSTICS_SHARE_QUOTA_GIB: '5' }).errors.some((e) => /storage outputs/.test(e)),
+    'below the SSD minimum means the outputs are not from this template');
+  const tight = render({ GHCP_PROXY_ERROR_DIAGNOSTICS: 'true', GHCP_PROXY_DATA_SIZE_LIMIT: '256Mi' });
+  assert.ok(tight.warnings.some((w) => /the pod is evicted when it fills up/.test(w)));
+  assert.ok(render({ GHCP_PROXY_DATA_SIZE_LIMIT: '1G' }).errors.some((e) => /GHCP_PROXY_DATA_SIZE_LIMIT must be a quantity/.test(e)));
+});
+
 test('renderer: refuses approval with missing values, secrets in ConfigMaps and open Proxy ranges', () => {
   const missing = renderOverlay(azdEnvironment({ GHCP_ENTERPRISE_SLUG: '', GHCP_CONFIG_APPROVED: 'true' }), path.join(os.tmpdir(), 'unused'));
   assert.ok(missing.errors.some((e) => /GHCP_CONFIG_APPROVED=true but these values are missing: GHCP_ENTERPRISE_SLUG/.test(e)));
@@ -546,13 +684,15 @@ test('one source of truth: image digests, Key Vault secret names, Bicep outputs 
   assert.ok(bootstrapKustomization.includes(images['ghcp-proxy'].split('@')[1]), 'bootstrap job uses the released Proxy image');
 
   const spcText = readFileSync(path.join(root, 'deploy/kubernetes/components/azure-aks/secret-provider-classes.yaml'), 'utf8')
+    + readFileSync(path.join(root, 'deploy/kubernetes/components/azure-shared-diagnostics/storage.yaml'), 'utf8')
     + readFileSync(path.join(directory, 'k8s/mysql-bootstrap/job.yaml'), 'utf8');
   const objectNames = new Set([...spcText.matchAll(/objectName: (ghcp-[a-z0-9-]+|mysql-[a-z0-9-]+)\n\s+objectType/g)].map((m) => m[1]));
   const postprovision = readFileSync(path.join(directory, 'hooks/postprovision.ps1'), 'utf8');
   const main = readFileSync(path.join(infra, 'main.bicep'), 'utf8');
+  const generatedByBicep = main + readFileSync(path.join(infra, 'modules', 'diagnostics-storage.bicep'), 'utf8');
   const readme = readFileSync(path.join(directory, 'README.md'), 'utf8');
   for (const name of objectNames) {
-    assert.ok(postprovision.includes(`'${name}'`) || main.includes(`'${name}'`), `${name} is generated or reported by the deployment`);
+    assert.ok(postprovision.includes(`'${name}'`) || generatedByBicep.includes(`'${name}'`), `${name} is generated or reported by the deployment`);
     assert.ok(readme.includes(name), `README documents Key Vault secret ${name}`);
   }
 
@@ -561,7 +701,8 @@ test('one source of truth: image digests, Key Vault secret names, Bicep outputs 
   const fromBicep = ['AZURE_CONTAINER_REGISTRY_ENDPOINT', 'AZURE_KEY_VAULT_NAME', 'AZURE_TENANT_ID', 'GHCP_WORKLOAD_CLIENT_ID', 'GHCP_NAMESPACE',
     'GHCP_GITHUB_HOSTING', 'GHCP_PROXY_REPLICAS', 'GHCP_DISK_SKU', 'GHCP_ILB_SUBNET_NAME', 'GHCP_SSO_ILB_IP', 'GHCP_CONSOLE_ILB_IP',
     'GHCP_PROXY_ILB_IP', 'VNET_ADDRESS_PREFIXES', 'PE_SUBNET_PREFIX', 'APPGW_SUBNET_PREFIX', 'AKS_SUBNET_PREFIX', 'POD_CIDR', 'MYSQL_FQDN',
-    'MYSQL_ADMIN_LOGIN', 'MYSQL_DATABASE', 'GHCP_NETWORK_POLICY_ENGINE', 'GHCP_PUBLIC_SSO_HOST', 'GHCP_PUBLIC_CONSOLE_HOST', 'APPGW_PRIVATE_IP'];
+    'MYSQL_ADMIN_LOGIN', 'MYSQL_DATABASE', 'GHCP_NETWORK_POLICY_ENGINE', 'GHCP_PUBLIC_SSO_HOST', 'GHCP_PUBLIC_CONSOLE_HOST', 'APPGW_PRIVATE_IP',
+    'AZURE_RESOURCE_GROUP', 'GHCP_PROXY_SHARED_DIAGNOSTICS', 'GHCP_DIAGNOSTICS_STORAGE_ACCOUNT', 'GHCP_DIAGNOSTICS_SHARE_NAME', 'GHCP_DIAGNOSTICS_SHARE_QUOTA_GIB'];
   for (const name of fromBicep) {
     assert.ok(outputs.has(name), `main.bicep outputs ${name}`);
     assert.ok(renderer.includes(name), `renderer reads ${name}`);
@@ -583,6 +724,7 @@ test('one source of truth: image digests, Key Vault secret names, Bicep outputs 
 test('repository hygiene: no tenant data, local paths, real host names or generated files in deploy/azure', () => {
   const files = [...walk(directory), ...walk(path.join(root, 'deploy/kubernetes/components/azure-aks')),
     ...walk(path.join(root, 'deploy/kubernetes/components/azure-proxy-ilb')), ...walk(path.join(root, 'deploy/kubernetes/overlays/azure-aks')),
+    ...walk(path.join(root, 'deploy/kubernetes/components/azure-shared-diagnostics')),
     path.join(root, 'deploy/kubernetes/azure-aks.test.mjs')];
   const builtInRoleIds = new Set(['7f951dda-4ed3-4680-a7ca-43fe172d538d', '4633458b-17de-408a-b874-0445c86b69e6',
     'b86a8fe4-44ce-4948-aee5-eccb2c155cd7', '4d97b98b-1d4f-4787-a291-c67834d212e7', 'b0d8363b-8ddd-447d-831f-62ca05bff136',

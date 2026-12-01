@@ -28,7 +28,8 @@ deploy/kubernetes/
 │   ├── network-policy/       默认拒绝 + 最小放行
 │   ├── azure-aks/            AKS 适配：ACR 镜像、Key Vault（CSI + Workload Identity）同步出同名 Secret、
 │   │                         Azure MySQL 根 CA、Azure Disk StorageClass、SSO / Console 内部负载均衡
-│   └── azure-proxy-ilb/      Proxy 内部负载均衡（只用于 LiteLLM 在另一个 AKS 集群时）
+│   ├── azure-proxy-ilb/      Proxy 内部负载均衡（只用于 LiteLLM 在另一个 AKS 集群时）
+│   └── azure-shared-diagnostics/  Proxy 错误诊断放到所有副本共享的 Azure Files NFS（列在 azure-aks 之后；deploy/azure README 第 10.1 节）
 ├── secret.example.yaml       Secret 与 MySQL CA 的占位格式（不被任何 kustomization 引用）
 ├── package.test.mjs          静态检查：渲染每个 overlay 并断言不变量
 └── azure-aks.test.mjs        静态检查：AKS overlay / 组件（每个 Pod 引用的 Secret 都由它挂载的 SecretProviderClass 同步等）
