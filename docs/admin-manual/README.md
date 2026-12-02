@@ -595,7 +595,9 @@ Copilot seat 列只反映**企业直接分配**的席位（不含组织、团队
 ![诊断详情](images/52-error-diagnostic-detail.png)
 
 - 顶部徽章：`Collection enabled/disabled` 表示是否在采集，`Sensitive data redacted` / `Unredacted records` 表示是否脱敏（图中 1）。**代码默认开启采集且不脱敏**（`PROXY_ERROR_DIAGNOSTICS_ENABLED=true`、`PROXY_ERROR_DIAGNOSTICS_REDACT=false`）；生产模板通常关闭采集或开启脱敏，以部署配置为准。
-- 即使脱敏，记录中仍有完整的调用方 hash（`X-User-Identity`）和请求内容摘要，只应让授权管理员访问，不要外发截图。
+- 凭据 header 不论是否脱敏都只显示掩码：`Authorization`、`Proxy-Authorization`、`Cookie`、`Set-Cookie`、`X-Api-Key`、`api-key` 显示为 `Bearer <masked sha256:xxxxxxxx>` 这样的形式，记录里的 curl 命令也一样。用 curl 重放前，把掩码换成真实的 API Key。8 位指纹是凭据 SHA-256 的前 8 位，相同指纹表示同一个凭据。升级前写入的旧记录在查看和下载时同样显示掩码。
+- 很大的请求或响应 body（超过 `PROXY_ERROR_DIAGNOSTICS_MAX_BODY_KB`，默认 512 KiB）只保存开头和结尾各一半，中间是一行 `<<<<< GHCP DIAGNOSTIC BODY TRUNCATED: … >>>>>`。`[BODY …]` 行里 `observedBytes` 是实际大小，`storedBytes` 是保存的大小。截断的请求不能直接用 curl 重放，curl 末尾会注明 `# Body omitted`。
+- 不脱敏时 prompt、代码和响应内容是原文；即使脱敏，记录中仍有完整的调用方 hash（`X-User-Identity`）和请求内容摘要，只应让授权管理员访问，不要外发截图。
 - **Clear all diagnostics** 清除**所有企业**的诊断记录，不只是筛选结果，不可撤销。
 
 ### 10.3 AI Credits Usage

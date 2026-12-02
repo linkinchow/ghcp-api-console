@@ -405,9 +405,10 @@ ports:
 | `REQUEST_STATS_PER_ACCOUNT_LIMIT` | `2` | 每个 identity 保留的最近请求统计数，必须为正整数；代码、Compose fallback 和环境变量示例默认值一致。 |
 | `PROXY_ERROR_DIAGNOSTICS_ENABLED` | `true` | 是否保存 Copilot 上游 HTTP、网络和响应流失败现场。 |
 | `PROXY_ERROR_DIAGNOSTICS_DIR` | Compose 为 `/data/error-diagnostics` | 人类可读诊断日志目录；默认位于 `proxy-data` volume。 |
-| `PROXY_ERROR_DIAGNOSTICS_REDACT` | `false` | 是否脱敏敏感 headers 和 JSON 字段；默认不脱敏。 |
+| `PROXY_ERROR_DIAGNOSTICS_REDACT` | `false` | 是否脱敏敏感 headers 和 JSON 字段；默认不脱敏。凭据 header 不论是否脱敏都只保存掩码。 |
 | `PROXY_ERROR_DIAGNOSTICS_MAX_FILE_MB` | `50` | 单个轮转文件目标上限 MB。 |
 | `PROXY_ERROR_DIAGNOSTICS_MAX_FILES` | `5` | 包含当前文件在内的最大文件数。 |
+| `PROXY_ERROR_DIAGNOSTICS_MAX_BODY_KB` | `512` | 每个 body 最多保存的 KiB；超出时保留开头和结尾各一半，中间标注截断；`0` 表示不截断。 |
 | `PROXY_ERROR_DIAGNOSTICS_SHARED` | `false` | 多 Proxy 实例共用一个 RWX 诊断卷时设为 `true`。 |
 | `PROXY_INSTANCE_ID` | 空（回落到 `HOSTNAME`） | 共享诊断模式下当前实例的独立子目录标识。 |
 | `GITHUB_OAUTH_CLIENT_ID` | OpenCode client id | Login Device Flow 使用的 OAuth client id；除非明确更换兼容 client，否则保持模板值。GHE.com 使用同一个 client id。 |
@@ -939,7 +940,7 @@ Docker Compose 使用以下持久化位置：
 
 当前 Login 内存队列和 settings cache 都按单实例设计，SSO、Login、Console 也仍使用本地 SQLite/文件。不要把 WAL SQLite 文件直接放到多节点 NFS/RWX 卷共享。Proxy 切换到 MySQL 后可以运行多个实例（见 6.1.2 节），但这只覆盖 Proxy；`sso`、`login`、`console` 必须保持单副本。
 
-Proxy 错误诊断默认每文件 50 MB、最多 5 个文件，按大小轮转。单条记录可能因同时包含原始请求和转换后的请求而超过 50 MB，此时会完整保存，并在下一次写入时轮转。清理记录可在 Console **Error Diagnostics** 页面执行；备份或复制 `proxy-data` 时应假定其中含有可直接使用的 API Key、Copilot token 和用户内容。
+Proxy 错误诊断默认每文件 50 MB、最多 5 个文件，按大小轮转。每个 body 最多保存 `PROXY_ERROR_DIAGNOSTICS_MAX_BODY_KB`（默认 512 KiB），超出部分只保留开头和结尾，所以几 MB 的失败请求不会很快挤掉旧记录；单条记录超过 50 MB 时（例如关闭了 body 上限）会完整保存，并在下一次写入时轮转。每个日志文件旁有一个很小的 `.idx` 索引，Console 列表只读索引。清理记录可在 Console **Error Diagnostics** 页面执行；备份或复制 `proxy-data` 时应假定其中含有用户内容，以及升级前写入的旧记录中的明文 API Key 和 Copilot token。
 
 ## 12. GHCP API Console 页面使用说明
 
@@ -1058,10 +1059,11 @@ Error Diagnostics 页面用于排查 Copilot 上游错误。Proxy 在以下场�
 
 默认 `PROXY_ERROR_DIAGNOSTICS_REDACT=false`，因此详情和下载可能包含：
 
-- 客户端 API Key、identity header 和其他原始 headers；
-- 发往 Copilot 的 Authorization bearer；
-- 完整 prompt、代码、工具参数和 tool result；
+- identity header 和其他非凭据的原始 headers；
+- 完整 prompt、代码、工具参数和 tool result（超过 `PROXY_ERROR_DIAGNOSTICS_MAX_BODY_KB` 时只有开头和结尾）；
 - 上游错误响应和异常 stack。
+
+客户端 API Key、发往 Copilot 的 Authorization、Cookie 等凭据 header 不论是否脱敏都只保存为 `Bearer <masked sha256:xxxxxxxx>`（8 位是凭据 SHA-256 的前缀，可用来比对是否同一个凭据），curl 命令里也一样，重放前需要换成真实凭据。
 
 如果环境不能通过其他方式保证文件和管理员访问安全，请设置 `PROXY_ERROR_DIAGNOSTICS_REDACT=true` 并重启 Proxy。脱敏开启后，敏感 headers 和 JSON key 会递归替换；无法安全解析的非 JSON、不完整或截断 body 不保存正文。该开关不影响常规 logger 自身的脱敏。
 

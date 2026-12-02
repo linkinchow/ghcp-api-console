@@ -550,7 +550,7 @@ TLS 处理见 `connection.ts:42` `createMysqlStorage()`：`required` → `ssl = 
 - `pruneAllRequestStats()` 只在 Proxy **启动时**调用一次（`src/proxy/src/server.ts:113`）。
 - 请求统计的裁剪还发生在每次 `recordRequestStat` 之后（受 `REQUEST_STATS_PER_ACCOUNT_LIMIT` 控制，默认 **2**，见 `src/proxy/src/config.ts:50`）。
 - `proxy_identity_initializations` 的租约靠 `lease_expires_at <= now` 的**惰性过期**（下一个抢占者顺手接管），而不是清理任务。
-- 错误诊断文件轮转在写入时触发（`src/proxy/src/diagnostics/errorDiagnosticsStore.ts:50` `await this.rotate(directory)`）。
+- 错误诊断文件轮转在写入时触发（`ErrorDiagnosticsStore.append()` 中的 `await this.rotate(directory)`，日志与 `.idx` 索引一起轮转）。
 
 ⚠️ `REQUEST_STATS_PER_ACCOUNT_LIMIT` 默认值是 `2`——即**每个账号默认只保留 2 条请求统计**。这个默认值极小，生产环境几乎肯定要调大。
 
@@ -566,7 +566,7 @@ TLS 处理见 `connection.ts:42` `createMysqlStorage()`：`required` → `ssl = 
 | 无头 Chromium | 驱动 Device Flow 的浏览器交互 | `src/login/src/auth/HeadlessPlaywrightAuthStrategy.ts`（`playwright-extra` + stealth） |
 | mock-github | 本地替代 SCIM | `src/mock-github/src/server.ts:71-154` |
 
-**错误诊断不落库**：`src/proxy/src/diagnostics/errorDiagnosticsStore.ts` 用 `appendFile` 写轮转文本日志（默认目录 `./data/error-diagnostics`，单文件 50MB、保留 5 个，见 `config.ts:53-56`）。多实例部署时需要 `PROXY_ERROR_DIAGNOSTICS_SHARED=true` + `PROXY_INSTANCE_ID`（`config.ts:57-60`，instanceId 回落顺序为 `PROXY_INSTANCE_ID` → `HOSTNAME` → `'proxy'`）。
+**错误诊断不落库**：`src/proxy/src/diagnostics/errorDiagnosticsStore.ts` 用 `appendFile` 写轮转文本日志，每个日志旁有记录偏移和摘要的 `.idx` 索引，列表只读索引（默认目录 `./data/error-diagnostics`，单文件 50MB、保留 5 个、每个 body 最多 512 KiB，见 `config.ts` 的 `errorDiagnostics*`；凭据 header 总是掩码，见 `diagnostics/credentialMasking.ts`）。多实例部署时需要 `PROXY_ERROR_DIAGNOSTICS_SHARED=true` + `PROXY_INSTANCE_ID`（`config.ts:57-60`，instanceId 回落顺序为 `PROXY_INSTANCE_ID` → `HOSTNAME` → `'proxy'`）。
 
 ---
 

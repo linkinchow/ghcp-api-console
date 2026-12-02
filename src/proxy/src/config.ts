@@ -29,6 +29,7 @@ export interface ProxyConfig {
   errorDiagnosticsRedact: boolean;
   errorDiagnosticsMaxFileBytes: number;
   errorDiagnosticsMaxFiles: number;
+  errorDiagnosticsMaxBodyBytes: number;
   errorDiagnosticsShared: boolean;
   errorDiagnosticsInstanceId: string;
   opencodeUserAgent: string;
@@ -60,6 +61,7 @@ export const config: ProxyConfig = {
   errorDiagnosticsRedact: readBoolean(process.env.PROXY_ERROR_DIAGNOSTICS_REDACT, false),
   errorDiagnosticsMaxFileBytes: readPositiveInteger(process.env.PROXY_ERROR_DIAGNOSTICS_MAX_FILE_MB, 50) * 1024 * 1024,
   errorDiagnosticsMaxFiles: readPositiveInteger(process.env.PROXY_ERROR_DIAGNOSTICS_MAX_FILES, 5),
+  errorDiagnosticsMaxBodyBytes: readNonNegativeInteger(process.env.PROXY_ERROR_DIAGNOSTICS_MAX_BODY_KB, 512) * 1024,
   errorDiagnosticsShared: readBoolean(process.env.PROXY_ERROR_DIAGNOSTICS_SHARED, false),
   errorDiagnosticsInstanceId: readOptionalString(process.env.PROXY_INSTANCE_ID)
     ?? readOptionalString(process.env.HOSTNAME)
@@ -91,6 +93,12 @@ function readPositiveInteger(value: string | undefined, defaultValue: number): n
 function readMigrationLockWait(value: string | undefined): number {
   const seconds = value?.trim() ? Number(value) : MYSQL_MIGRATION_LOCK_WAIT.defaultSeconds;
   return assertMysqlMigrationLockWait(seconds);
+}
+
+function readNonNegativeInteger(value: string | undefined, defaultValue: number): number {
+  const parsed = Number(value ?? defaultValue);
+  if (!Number.isInteger(parsed) || parsed < 0) throw new Error(`Invalid non-negative integer "${value}".`);
+  return parsed;
 }
 
 export function readBoolean(value: string | undefined, defaultValue: boolean): boolean {

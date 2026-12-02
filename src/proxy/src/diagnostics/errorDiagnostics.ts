@@ -13,6 +13,7 @@ import {
 } from '@ghcp/shared';
 import { config } from '../config.js';
 import { Logger } from '../logger.js';
+import { isCredentialHeader, maskCredentialValue } from './credentialMasking.js';
 import { ErrorDiagnosticsStore } from './errorDiagnosticsStore.js';
 
 const RESPONSE_CAPTURE_LIMIT = 20 * 1024 * 1024;
@@ -232,14 +233,7 @@ function bodyDto(
 ): ProxyErrorDiagnosticBodyDto {
   if (!config.errorDiagnosticsRedact) {
     const textual = isTextContentType(contentType) && !isEncodedContent(contentEncoding);
-    return {
-      encoding: textual ? 'utf8' : 'base64',
-      data: body.buffer.toString(textual ? 'utf8' : 'base64'),
-      byteLength: body.byteLength,
-      capturedByteLength: body.buffer.byteLength,
-      truncated: body.truncated,
-      complete: body.complete,
-    };
+    return cappedBodyDto(body.buffer, textual ? 'utf8' : 'base64', body.byteLength, body.complete, body.truncated);
   }
   if (!body.complete || body.truncated) {
     return unavailableBody(body, 'Body unavailable because incomplete or truncated content cannot be safely redacted.');
@@ -249,17 +243,78 @@ function bodyDto(
   }
   try {
     const redacted = JSON.stringify(redactSensitiveValue(JSON.parse(body.buffer.toString('utf8'))));
-    return {
-      encoding: 'utf8',
-      data: redacted,
-      byteLength: body.byteLength,
-      capturedByteLength: Buffer.byteLength(redacted),
-      truncated: false,
-      complete: true,
-    };
+    return cappedBodyDto(Buffer.from(redacted, 'utf8'), 'utf8', body.byteLength, true, false);
   } catch {
     return unavailableBody(body, 'Body unavailable because JSON content could not be safely parsed for redaction.');
   }
+}
+
+/**
+ * Stores at most PROXY_ERROR_DIAGNOSTICS_MAX_BODY_KB of a body: the first and last halves are kept
+ * around an explicit marker so the request shape (model, tools, system prompt) and the latest
+ * messages stay readable while multi-megabyte bodies no longer exhaust the rotation budget.
+ * byteLength keeps the observed size; capturedByteLength is the number of body bytes stored.
+ */
+export function cappedBodyDto(
+  buffer: Buffer,
+  encoding: 'utf8' | 'base64',
+  observedBytes: number,
+  complete: boolean,
+  alreadyTruncated: boolean,
+  maxBytes = config.errorDiagnosticsMaxBodyBytes,
+): ProxyErrorDiagnosticBodyDto {
+  if (maxBytes <= 0 || buffer.byteLength <= maxBytes) {
+    return {
+      encoding,
+      data: buffer.toString(encoding),
+      byteLength: observedBytes,
+      capturedByteLength: buffer.byteLength,
+      truncated: alreadyTruncated,
+      complete,
+    };
+  }
+  const headLimit = Math.ceil(maxBytes / 2);
+  const tailLimit = maxBytes - headLimit;
+  const headEnd = encoding === 'utf8' ? utf8BoundaryAtOrBefore(buffer, headLimit) : headLimit;
+  const tailStart = encoding === 'utf8'
+    ? utf8BoundaryAtOrAfter(buffer, buffer.byteLength - tailLimit)
+    : buffer.byteLength - tailLimit;
+  const head = buffer.subarray(0, headEnd);
+  const tail = buffer.subarray(tailStart);
+  const storedBytes = head.byteLength + tail.byteLength;
+  const marker = [
+    '',
+    '',
+    `<<<<< GHCP DIAGNOSTIC BODY TRUNCATED: kept first ${head.byteLength} and last ${tail.byteLength} bytes, `
+      + `omitted ${buffer.byteLength - storedBytes} bytes in between (observed ${observedBytes} bytes; `
+      + `PROXY_ERROR_DIAGNOSTICS_MAX_BODY_KB=${Math.round(maxBytes / 1024)}) >>>>>`,
+    '',
+    '',
+  ].join('\n');
+  return {
+    encoding,
+    data: `${head.toString(encoding)}${marker}${tail.toString(encoding)}`,
+    byteLength: observedBytes,
+    capturedByteLength: storedBytes,
+    truncated: true,
+    complete,
+  };
+}
+
+function utf8BoundaryAtOrBefore(buffer: Buffer, index: number): number {
+  let boundary = index;
+  while (boundary > 0 && isUtf8Continuation(buffer[boundary])) boundary -= 1;
+  return boundary;
+}
+
+function utf8BoundaryAtOrAfter(buffer: Buffer, index: number): number {
+  let boundary = index;
+  while (boundary < buffer.byteLength && isUtf8Continuation(buffer[boundary])) boundary += 1;
+  return boundary;
+}
+
+function isUtf8Continuation(byte: number | undefined): boolean {
+  return byte !== undefined && (byte & 0xc0) === 0x80;
 }
 
 function unavailableBody(body: CapturedResponseBody, unavailableReason: string): ProxyErrorDiagnosticBodyDto {
@@ -274,11 +329,13 @@ function unavailableBody(body: CapturedResponseBody, unavailableReason: string):
 }
 
 function diagnosticHeaders(headers: HttpHeaderPair[]): HttpHeaderPair[] {
-  if (!config.errorDiagnosticsRedact) return headers.map((header) => ({ ...header }));
-  return headers.map((header) => ({
-    name: header.name,
-    value: isSensitiveHeader(header.name) ? '<redacted>' : header.value,
-  }));
+  return headers.map((header) => {
+    if (config.errorDiagnosticsRedact && isSensitiveHeader(header.name)) {
+      return { name: header.name, value: '<redacted>' };
+    }
+    if (isCredentialHeader(header.name)) return { name: header.name, value: maskCredentialValue(header.value) };
+    return { ...header };
+  });
 }
 
 function rawHeadersToPairs(rawHeaders: string[]): HttpHeaderPair[] {

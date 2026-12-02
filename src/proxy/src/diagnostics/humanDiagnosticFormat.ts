@@ -11,6 +11,15 @@ import type {
 const BEGIN_PREFIX = '===== GHCP PROXY ERROR DIAGNOSTIC BEGIN ';
 const END_PREFIX = '===== GHCP PROXY ERROR DIAGNOSTIC END ';
 const METADATA_PREFIX = 'Metadata: ';
+const BEGIN_PREFIX_BYTES = Buffer.from(BEGIN_PREFIX, 'latin1');
+const BEGIN_LINE_PATTERN = /^===== GHCP PROXY ERROR DIAGNOSTIC BEGIN ([0-9a-f-]+) =====$/;
+
+/** Location of one complete diagnostic block inside a log file, plus its list metadata. */
+export interface DiagnosticBlockLocation {
+  summary: ProxyErrorDiagnosticSummaryDto;
+  offset: number;
+  length: number;
+}
 
 export function formatDiagnosticRecord(record: ProxyErrorDiagnosticRecordDto): string {
   const summary = toDiagnosticSummary(record);
@@ -76,6 +85,44 @@ export function parseDiagnosticLog(content: string): ProxyErrorDiagnosticDetailD
     }
   }
   return records;
+}
+
+/**
+ * Finds complete diagnostic blocks in raw log bytes without decoding bodies. Byte offsets are
+ * relative to the start of the buffer plus baseOffset so callers can later read a single block.
+ */
+export function scanDiagnosticBlocks(buffer: Buffer, baseOffset = 0): DiagnosticBlockLocation[] {
+  const blocks: DiagnosticBlockLocation[] = [];
+  let position = 0;
+  for (;;) {
+    const begin = buffer.indexOf(BEGIN_PREFIX_BYTES, position);
+    if (begin === -1) break;
+    const beginLineEnd = buffer.indexOf(10, begin);
+    if (beginLineEnd === -1) break;
+    position = beginLineEnd + 1;
+    if (begin > 0 && buffer[begin - 1] !== 10) continue;
+    const id = BEGIN_LINE_PATTERN.exec(buffer.toString('latin1', begin, beginLineEnd))?.[1];
+    if (!id) continue;
+    const endMarker = Buffer.from(`\n${END_PREFIX}${id} =====`, 'latin1');
+    const endIndex = buffer.indexOf(endMarker, beginLineEnd);
+    if (endIndex === -1) continue;
+    const metadataLineEnd = buffer.indexOf(10, beginLineEnd + 1);
+    if (metadataLineEnd === -1 || metadataLineEnd > endIndex) continue;
+    const metadataLine = buffer.toString('utf8', beginLineEnd + 1, metadataLineEnd);
+    if (!metadataLine.startsWith(METADATA_PREFIX)) continue;
+    let summary: ProxyErrorDiagnosticSummaryDto;
+    try {
+      summary = JSON.parse(metadataLine.slice(METADATA_PREFIX.length)) as ProxyErrorDiagnosticSummaryDto;
+    } catch {
+      continue;
+    }
+    if (summary.id !== id) continue;
+    let blockEnd = endIndex + endMarker.length;
+    if (buffer[blockEnd] === 10) blockEnd += 1;
+    blocks.push({ summary, offset: baseOffset + begin, length: blockEnd - begin });
+    position = blockEnd;
+  }
+  return blocks;
 }
 
 export function toDiagnosticSummary(record: ProxyErrorDiagnosticRecordDto): ProxyErrorDiagnosticSummaryDto {
@@ -165,6 +212,9 @@ function formatCurl(request: ProxyErrorDiagnosticRequestDto, url: string, diagno
     command.push(`  -H ${shellQuote(`${header.name}: ${header.value}`)}`);
   }
   if (!request.body?.data) return command.join(' \\\n');
+  if (request.body.truncated) {
+    return `${command.join(' \\\n')}\n# Body omitted: the stored copy is truncated (${request.body.capturedByteLength} of ${request.body.byteLength} bytes kept), so it cannot be replayed.`;
+  }
   if (request.body.encoding === 'utf8') {
     const delimiter = `GHCP_DIAGNOSTIC_BODY_${diagnosticId.replaceAll('-', '_')}`;
     command.push(`  --data-binary @- <<'${delimiter}'`);

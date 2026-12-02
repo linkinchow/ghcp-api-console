@@ -37,7 +37,7 @@ Proxy 启动时读取一次企业 registry（`ENTERPRISE_REGISTRY_FILE`，可选
 | 模型与路径校验 | `src/copilot/copilotClient.ts` | 使用 OAuth bearer 读取 `/models`，判断模型是否适用于当前 API 路径；缓存按 identity 隔离 1 小时，失败时可短期使用旧缓存。 |
 | 请求转发 | `src/routes/compatible.ts` | 使用 OpenCode headers 转发 JSON/SSE 响应；上游 401 时清除 OAuth token 并要求重新授权。 |
 | 请求统计 | `src/db/requestStatsRepo.ts` | 记录路径、模型、成功/失败、失败原因、输入/输出/cache token；按账号保留最近 N 条。 |
-| 错误诊断 | `src/diagnostics/*` | 保存原始入站请求、实际转发请求和上游错误响应；使用有界轮转的人类可读日志，可选递归脱敏。 |
+| 错误诊断 | `src/diagnostics/*` | 保存原始入站请求、实际转发请求和上游错误响应；使用有界轮转的人类可读日志和索引文件，凭据 header 总是掩码，body 按上限截断，可选递归脱敏。 |
 | Claude Code 优化 | `src/routes/claudeCodeMode.ts`、`src/routes/claudeCodeCompat.ts`、`src/routes/anthropicModelProfiles.ts` | 可选开启，对 `/v1/messages*` 做 Anthropic/Claude Code 兼容处理、模型规范化和 profile 驱动的 thinking/effort 修正；支持请求头覆盖默认模式。 |
 
 当前提供基于 Node test runner 的认证/迁移/路由测试和 `start:prod` 脚本；Dockerfile 未声明 `EXPOSE`/`HEALTHCHECK`。
@@ -122,8 +122,9 @@ Proxy 通过 `dotenv/config` 读取环境变量。未设置时使用 `src/config
 | `REQUEST_STATS_PER_ACCOUNT_LIMIT` | `2` / `2` | 否 | 每个 identity 保留的请求统计条数；必须为正整数。 |
 | `PROXY_ERROR_DIAGNOSTICS_ENABLED` | `true` / `true` | 否 | 是否保存 Copilot 上游失败诊断。关闭后控制台错误摘要仍会输出。 |
 | `PROXY_ERROR_DIAGNOSTICS_DIR` | `./data/error-diagnostics` / 同 | 否 | 轮转文本日志目录；Compose 使用 `/data/error-diagnostics`。 |
-| `PROXY_ERROR_DIAGNOSTICS_REDACT` | `false` / `false` | 否 | 是否脱敏敏感 headers 和 JSON 字段。默认不脱敏，会保存凭据与完整用户内容。 |
+| `PROXY_ERROR_DIAGNOSTICS_REDACT` | `false` / `false` | 否 | 是否脱敏敏感 headers 和 JSON 字段。默认不脱敏，会保存完整用户内容；凭据 header（`Authorization`、`Cookie`、`X-Api-Key` 等）无论是否脱敏都只保存掩码。 |
 | `PROXY_ERROR_DIAGNOSTICS_MAX_FILE_MB` | `50` / `50` | 否 | 单个诊断文件目标上限 MB；必须为正整数。超大单条记录保持完整。 |
+| `PROXY_ERROR_DIAGNOSTICS_MAX_BODY_KB` | `512` / `512` | 否 | 每个 body（入站请求、上游请求、上游响应各自计算）最多保存的字节数（KiB）。超出时保留开头和结尾各一半，中间换成截断标记；`0` 表示不截断。必须为非负整数。 |
 | `PROXY_ERROR_DIAGNOSTICS_MAX_FILES` | `5` / `5` | 否 | 包含当前文件在内的最大轮转文件数；必须为正整数。 |
 | `PROXY_ERROR_DIAGNOSTICS_SHARED` | `false` / `false` | 否 | 在多 Pod 共用 RWX 根目录时启用实例隔离写入和聚合读取。 |
 | `PROXY_INSTANCE_ID` | `HOSTNAME` / 空 | 共享诊断模式 | 当前 Pod 的安全目录标识；Kubernetes 建议通过 Downward API 注入 Pod 名。 |
@@ -144,7 +145,7 @@ Proxy 当前没有 runtime settings 表、Settings 页面字段或 `/api/setting
 
 `REQUEST_STATS_PER_ACCOUNT_LIMIT` 是 env-only 的数据保留策略：每次写入统计后清理当前 identity 的旧记录，服务启动时还会对所有 identity 清理一次。代码、Compose fallback、根 `.env.example` 和 `src/proxy/.env.example` 均默认为 `2`。该值必须是正整数。
 
-错误诊断同样是 env-only。默认启用并写入 `diagnostics.log`、`diagnostics.1.log` 等轮转文件；Compose 的目录位于现有 `proxy-data` volume，容器重启后仍保留。每条记录直接列出 headers、格式化后的 JSON/text body、入站请求和实际上游请求的 curl 命令。`PROXY_ERROR_DIAGNOSTICS_REDACT=false` 时，文件会原样包含 API Key、Copilot Authorization、用户 prompt、工具参数和响应内容，必须限制 volume、备份和 Console 管理员权限。设置为 `true` 后会脱敏敏感 headers，并递归脱敏可安全解析的 JSON；无法安全脱敏的非 JSON 或不完整 body 不写正文。
+错误诊断同样是 env-only。默认启用并写入 `diagnostics.log`、`diagnostics.1.log` 等轮转文件；Compose 的目录位于现有 `proxy-data` volume，容器重启后仍保留。每条记录直接列出 headers、格式化后的 JSON/text body、入站请求和实际上游请求的 curl 命令。`PROXY_ERROR_DIAGNOSTICS_REDACT=false` 时，文件会原样包含用户 prompt、工具参数和响应内容，必须限制 volume、备份和 Console 管理员权限。凭据 header（`Authorization`、`Proxy-Authorization`、`Cookie`、`Set-Cookie`、`X-Api-Key`、`api-key`、`X-Internal-Token`）在任何设置下都只保存为 `Bearer <masked sha256:xxxxxxxx>` 形式的掩码，curl 命令里也是掩码，重放前要换成真实凭据；掩码里的 8 位指纹是凭据 SHA-256 的前 8 位，可用于判断两条记录是否用了同一个凭据。设置为 `true` 后会脱敏敏感 headers，并递归脱敏可安全解析的 JSON；无法安全脱敏的非 JSON 或不完整 body 不写正文。
 
 根 `.env` 还包含其他服务的变量，但 Proxy 只读取上表项目。Docker Compose 只会把 `docker-compose.yml` 中 Proxy `environment` 明确列出的变量传入容器。
 
@@ -451,7 +452,7 @@ SQLite 是默认的单 Pod 模式，不能把同一个 SQLite 文件以 RWX 方�
 
 ### 6.2 错误诊断文本日志
 
-诊断不写入 SQLite/MySQL。单 Pod 模式由 `ErrorDiagnosticsStore` 串行化 append/rotate/clear。共享模式要求所有 Proxy Pod 挂载同一个 RWX 根目录，每个 `PROXY_INSTANCE_ID` 只写自己的子目录，列表与详情跨实例聚合，并使用共享 clear marker 避免删除其他 Pod 正在写入的文件。两种模式都会忽略进程异常退出留下的不完整记录。每条记录使用明确的 BEGIN/END 标记，正文包含：
+诊断不写入 SQLite/MySQL。单 Pod 模式由 `ErrorDiagnosticsStore` 串行化 append/rotate/clear；列表和详情读取不进入这个队列，不会让写诊断（以及等待写入的失败响应）排在长时间读取后面。共享模式要求所有 Proxy Pod 挂载同一个 RWX 根目录，每个 `PROXY_INSTANCE_ID` 只写自己的子目录，列表与详情跨实例聚合，并使用共享 clear marker 避免删除其他 Pod 正在写入的文件。两种模式都会忽略进程异常退出留下的不完整记录。每条记录使用明确的 BEGIN/END 标记，正文包含：
 
 - `failureKind`: `http`、`fetch` 或 `stream`；
 - identity、兼容 API path、model 和时间；
@@ -460,7 +461,11 @@ SQLite 是默认的单 Pod 模式，不能把同一个 SQLite 文件以 RWX 方�
 - 上游 status、headers、完整或截断的 body；
 - transport/stream 异常的 name、message、stack 和 cause。
 
-普通 JSON、text、SSE 等 body 直接以 UTF-8 明文保存，可解析 JSON 会缩进格式化。只有压缩或二进制 body 才标记编码并使用 base64。管理页面直接预览同一文本记录，下载文件与磁盘 `.log` 内容一致。
+普通 JSON、text、SSE 等 body 直接以 UTF-8 明文保存，可解析 JSON 会缩进格式化。只有压缩或二进制 body 才标记编码并使用 base64。管理页面直接预览同一文本记录，下载文件与磁盘 `.log` 中的记录一致（旧版本写入的明文凭据 header 在读取时掩码）。
+
+**索引文件**：每个 `diagnostics[.N].log` 旁边有一个同名的 `.idx`（JSON lines，每条记录一行：版本、记录在日志中的字节偏移和长度、列表摘要），与日志一起轮转、一起清除。列表只读 `.idx`，并按文件身份（设备号 + inode）缓存，之后只读新追加的行；详情按偏移只读一条记录，读到的块不匹配（例如恰好遇到别的 Pod 轮转）时重新定位，最多 3 次。`.idx` 不存在或没有覆盖到日志末尾的字节（旧版本写的日志、进程在写日志和写索引之间退出）会按 BEGIN/END 标记扫描一次，结果按文件身份和大小缓存。升级后第一次写入时，如果当前的 `diagnostics.log` 是旧格式（没有 `.idx`），先把它轮转成 `diagnostics.1.log` 再写新文件，因此旧记录不丢失、写入路径也不需要扫描旧文件；代价是最旧的一个文件会提前一次被淘汰。
+
+**body 上限**：每个 body 最多保存 `PROXY_ERROR_DIAGNOSTICS_MAX_BODY_KB`（默认 512 KiB）。超出时保留开头和结尾各一半（UTF-8 不会切断字符），中间是一行 `<<<<< GHCP DIAGNOSTIC BODY TRUNCATED: kept first … and last … bytes, omitted … bytes in between (observed … bytes; …) >>>>>`。`[BODY …]` 行的 `observedBytes` 是实际大小，`storedBytes` 是保存的字节数，`truncated=true`。截断的请求 body 不再写进 curl（curl 末尾注明 `# Body omitted`），因为截断后不能重放。脱敏开启时先脱敏再截断。
 
 ### 6.3 主要领域对象
 
