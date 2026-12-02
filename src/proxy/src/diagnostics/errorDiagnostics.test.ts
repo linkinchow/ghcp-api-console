@@ -442,6 +442,172 @@ test('persists token-count fallback upstream errors before returning a local est
   });
 });
 
+test('a diagnostic write that never finishes does not hold the failure response past the write timeout', async (t) => {
+  await withDiagnosticsStore(false, async () => {
+    const warnings = captureWarnings(t);
+    const timeoutMs = 200;
+    const originalTimeout = config.errorDiagnosticsWriteTimeoutMs;
+    const originalAppend = errorDiagnosticsStore.append;
+    // Simulates an unreachable hard-mounted NFS share: the file call never returns.
+    const hung = deferred();
+    let appendCalls = 0;
+    errorDiagnosticsStore.append = () => {
+      appendCalls += 1;
+      return hung.promise;
+    };
+    config.errorDiagnosticsWriteTimeoutMs = timeoutMs;
+    try {
+      const identity = `hung-write-${randomUUID()}`;
+      const context = createErrorDiagnosticContext(fakeRequest(Buffer.from('{"model":"gpt-5"}')), identity, '/responses', 'gpt-5');
+      const prepared = prepareCopilotRequest(
+        { identity, accessToken: 'upstream-value', api: 'https://api.githubcopilot.com' },
+        '/responses',
+        { model: 'gpt-5' },
+      );
+      const client = recordingResponse();
+      const started = Date.now();
+      await pipeAndRecord(
+        new Response('{"error":"bad gateway"}', { status: 502, headers: { 'Content-Type': 'application/json' } }),
+        prepared,
+        client.res,
+        { identity, path: '/responses', model: 'gpt-5' },
+        context,
+      );
+      const firstElapsed = Date.now() - started;
+      assert.equal(client.statusCode, 502, 'the client still gets the upstream status');
+      assert.ok(client.sentAt !== undefined, 'the failure response was sent');
+      assert.ok(firstElapsed >= timeoutMs - 20, `waited for the write timeout (${firstElapsed} ms)`);
+      assert.ok(firstElapsed < timeoutMs + 2000, `did not wait for the hung write (${firstElapsed} ms)`);
+      const [stat] = await listRequestStats(DEFAULT_ENTERPRISE_ID, identity, 10);
+      const diagnosticId = /\[ref: ([a-f0-9-]{36})\]$/.exec(stat?.failureReason ?? '')?.[1];
+      assert.ok(diagnosticId, 'the diagnosticId is still returned to the caller');
+      const timeoutWarning = warnings.find((line) => line.includes('diagnostic-persistence-timeout'));
+      assert.ok(timeoutWarning, 'a warn log says the diagnostic may be missing');
+      assert.ok(timeoutWarning.includes(diagnosticId));
+
+      // While that write is still stalled, a later failure does not wait for the timeout again.
+      const secondStarted = Date.now();
+      const secondId = await recordHttpFailure(
+        context,
+        prepared,
+        new Response('{"error":"still failing"}', { status: 503, headers: { 'Content-Type': 'application/json' } }),
+      );
+      const secondElapsed = Date.now() - secondStarted;
+      assert.match(secondId, /^[a-f0-9-]{36}$/);
+      assert.notEqual(secondId, diagnosticId);
+      assert.ok(secondElapsed < timeoutMs / 2, `later failure answered without waiting (${secondElapsed} ms)`);
+      assert.equal(appendCalls, 2);
+      assert.equal(warnings.filter((line) => line.includes('diagnostic-persistence-timeout')).length, 2);
+    } finally {
+      errorDiagnosticsStore.append = originalAppend;
+      config.errorDiagnosticsWriteTimeoutMs = originalTimeout;
+      hung.resolve();
+      await settleBackgroundWrites();
+    }
+  });
+});
+
+test('bounds the diagnostics write queue while writes are stalled and drops the excess', async (t) => {
+  await withDiagnosticsStore(false, async () => {
+    const warnings = captureWarnings(t);
+    const originalTimeout = config.errorDiagnosticsWriteTimeoutMs;
+    const originalMaxPending = errorDiagnosticsStore.options.maxPendingWrites;
+    const droppedBefore = errorDiagnosticsStore.writeStats().dropped;
+    // Hold the store's real write queue, as a write blocked on an unreachable share would.
+    const queue = errorDiagnosticsStore as unknown as { writeQueue: Promise<void> };
+    const gate = deferred();
+    queue.writeQueue = gate.promise;
+    config.errorDiagnosticsWriteTimeoutMs = 100;
+    errorDiagnosticsStore.options.maxPendingWrites = 2;
+    try {
+      const context = createErrorDiagnosticContext(
+        fakeRequest(Buffer.from('{"model":"gpt-5"}')),
+        `bounded-queue-${randomUUID()}`,
+        '/responses',
+        'gpt-5',
+      );
+      const prepared = prepareCopilotRequest(
+        { identity: context.identity, accessToken: 'upstream-value', api: 'https://api.githubcopilot.com' },
+        '/responses',
+        { model: 'gpt-5' },
+      );
+      const ids: string[] = [];
+      const elapsed: number[] = [];
+      for (let index = 0; index < 6; index += 1) {
+        const started = Date.now();
+        ids.push(await recordHttpFailure(
+          context,
+          prepared,
+          new Response(`{"error":"failure ${index}"}`, { status: 502, headers: { 'Content-Type': 'application/json' } }),
+        ));
+        elapsed.push(Date.now() - started);
+      }
+      assert.equal(new Set(ids).size, 6, 'every failure still gets its own diagnosticId');
+      assert.ok(elapsed.slice(1).every((ms) => ms < 50), `only the first failure waits: ${elapsed.join(', ')} ms`);
+      assert.deepEqual(errorDiagnosticsStore.writeStats(), { pending: 2, dropped: droppedBefore + 4 });
+      const dropped = warnings.filter((line) => line.includes('diagnostic-dropped'));
+      assert.equal(dropped.length, 4);
+      assert.ok(ids.slice(2).every((id) => dropped.some((line) => line.includes(id))));
+
+      // Once the share answers again the queued writes land late; the dropped ones never do.
+      gate.resolve();
+      await settleBackgroundWrites();
+      assert.equal(errorDiagnosticsStore.writeStats().pending, 0);
+      const listed = await errorDiagnosticsStore.list(1, 10);
+      assert.deepEqual(new Set(listed.items.map((item) => item.id)), new Set(ids.slice(0, 2)));
+    } finally {
+      gate.resolve();
+      errorDiagnosticsStore.options.maxPendingWrites = originalMaxPending;
+      config.errorDiagnosticsWriteTimeoutMs = originalTimeout;
+      await settleBackgroundWrites();
+    }
+  });
+});
+
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolvePromise!: () => void;
+  const promise = new Promise<void>((resolveDeferred) => { resolvePromise = resolveDeferred; });
+  return { promise, resolve: resolvePromise };
+}
+
+function captureWarnings(t: { mock: { method: (target: object, name: string, impl: (...args: unknown[]) => void) => unknown } }): string[] {
+  const lines: string[] = [];
+  t.mock.method(console, 'warn', (...args: unknown[]) => { lines.push(args.map(String).join(' ')); });
+  return lines;
+}
+
+/** Lets released background writes finish and their late-outcome handlers run. */
+async function settleBackgroundWrites(): Promise<void> {
+  for (let attempt = 0; attempt < 200 && errorDiagnosticsStore.writeStats().pending > 0; attempt += 1) {
+    await new Promise((resolveWait) => setTimeout(resolveWait, 5));
+  }
+  await new Promise((resolveWait) => setImmediate(resolveWait));
+}
+
+function recordingResponse(): { res: ExpressResponse; readonly statusCode: number | undefined; readonly sentAt: number | undefined } {
+  let statusCode: number | undefined;
+  let sentAt: number | undefined;
+  const markSent = (): void => { sentAt ??= Date.now(); };
+  const response = {
+    status: (code: number) => { statusCode = code; return response; },
+    setHeader: () => response,
+    write: () => { markSent(); return true; },
+    send: () => { markSent(); return response; },
+    end: () => { markSent(); return response; },
+    json: () => { markSent(); return response; },
+    type: () => response,
+    get statusCode() { return statusCode; },
+    set statusCode(code: number | undefined) { statusCode = code; },
+    get headersSent() { return sentAt !== undefined; },
+    get writableEnded() { return false; },
+  };
+  return {
+    res: response as unknown as ExpressResponse,
+    get statusCode() { return statusCode; },
+    get sentAt() { return sentAt; },
+  };
+}
+
 async function withDiagnosticsStore(redacted: boolean, run: () => Promise<void>): Promise<void> {
   const original = {
     enabled: errorDiagnosticsStore.options.enabled,

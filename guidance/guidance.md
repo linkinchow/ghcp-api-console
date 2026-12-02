@@ -409,6 +409,8 @@ ports:
 | `PROXY_ERROR_DIAGNOSTICS_MAX_FILE_MB` | `50` | 单个轮转文件目标上限 MB。 |
 | `PROXY_ERROR_DIAGNOSTICS_MAX_FILES` | `5` | 包含当前文件在内的最大文件数。 |
 | `PROXY_ERROR_DIAGNOSTICS_MAX_BODY_KB` | `512` | 每个 body 最多保存的 KiB；超出时保留开头和结尾各一半，中间标注截断；`0` 表示不截断。 |
+| `PROXY_ERROR_DIAGNOSTICS_WRITE_TIMEOUT_MS` | `3000` | 失败请求最多等诊断写入的毫秒数；超时后照常返回并记 warn，写入在后台继续；`0` 表示一直等。 |
+| `PROXY_ERROR_DIAGNOSTICS_MAX_PENDING_WRITES` | `50` | 在途（排队或正在写）的诊断写入上限；满了直接丢弃新记录并计数。 |
 | `PROXY_ERROR_DIAGNOSTICS_SHARED` | `false` | 多 Proxy 实例共用一个 RWX 诊断卷时设为 `true`。 |
 | `PROXY_INSTANCE_ID` | 空（回落到 `HOSTNAME`） | 共享诊断模式下当前实例的独立子目录标识。 |
 | `GITHUB_OAUTH_CLIENT_ID` | OpenCode client id | Login Device Flow 使用的 OAuth client id；除非明确更换兼容 client，否则保持模板值。GHE.com 使用同一个 client id。 |

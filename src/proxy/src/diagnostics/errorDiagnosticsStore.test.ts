@@ -4,7 +4,7 @@ import { appendFile, mkdir, readFile, rm, utimes, writeFile } from 'node:fs/prom
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import type { ProxyErrorDiagnosticRecordDto } from '@ghcp/shared';
-import { ErrorDiagnosticsStore } from './errorDiagnosticsStore.js';
+import { ErrorDiagnosticsQueueFullError, ErrorDiagnosticsStore } from './errorDiagnosticsStore.js';
 import { formatDiagnosticRecord, parseDiagnosticLog } from './humanDiagnosticFormat.js';
 
 test('rotates by size, retains configured files, lists newest first, looks up, and clears', async () => {
@@ -37,6 +37,40 @@ test('rotates by size, retains configured files, lists newest first, looks up, a
 
     await store.clear();
     assert.equal((await store.list()).total, 0);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('rejects appends beyond maxPendingWrites without queueing them and counts the drops', async () => {
+  const directory = testDirectory();
+  const store = new ErrorDiagnosticsStore({
+    enabled: true,
+    directory,
+    redacted: false,
+    maxFileBytes: 10 * 1024 * 1024,
+    maxFiles: 2,
+    maxPendingWrites: 2,
+  });
+  const records = Array.from({ length: 5 }, (_, index) => record(
+    `20000000-0000-4000-8000-${String(index).padStart(12, '0')}`,
+    new Date(Date.UTC(2026, 6, 31, 9, 2, index)).toISOString(),
+  ));
+
+  try {
+    // Issued in the same tick, before any write can finish: only two fit in the queue.
+    const results = await Promise.allSettled(records.map((value) => store.append(value)));
+    assert.deepEqual(results.map((result) => result.status), ['fulfilled', 'fulfilled', 'rejected', 'rejected', 'rejected']);
+    for (const result of results.slice(2)) {
+      assert.ok(result.status === 'rejected' && result.reason instanceof ErrorDiagnosticsQueueFullError);
+    }
+    assert.deepEqual(store.writeStats(), { pending: 0, dropped: 3 });
+    assert.deepEqual(new Set((await store.list()).items.map((item) => item.id)), new Set([records[0]!.id, records[1]!.id]));
+
+    // Settled writes free their slots.
+    await store.append(records[2]!);
+    assert.equal((await store.list()).total, 3);
+    assert.deepEqual(store.writeStats(), { pending: 0, dropped: 3 });
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

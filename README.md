@@ -224,6 +224,7 @@ cp .env.example .env
 | `PROXY_ERROR_DIAGNOSTICS_REDACT` | 是否脱敏诊断中的敏感 headers 和 JSON 字段；默认 `false`，即保留原始请求内容。凭据 header（`Authorization`、`Proxy-Authorization`、`Cookie`、`Set-Cookie`、`X-Api-Key`、`api-key`、`X-Internal-Token`）不论是否脱敏都只保存掩码（含 curl 命令）。 |
 | `PROXY_ERROR_DIAGNOSTICS_MAX_FILE_MB` / `PROXY_ERROR_DIAGNOSTICS_MAX_FILES` | 轮转上限；默认每文件 `50 MB`、保留 `5` 个文件。 |
 | `PROXY_ERROR_DIAGNOSTICS_MAX_BODY_KB` | 每个 body 最多保存的 KiB，默认 `512`；超出时保留开头和结尾各一半并标注截断，`0` 表示不截断。 |
+| `PROXY_ERROR_DIAGNOSTICS_WRITE_TIMEOUT_MS` / `PROXY_ERROR_DIAGNOSTICS_MAX_PENDING_WRITES` | 失败请求最多等诊断写入多少毫秒（默认 `3000`，`0` 表示一直等），以及最多允许多少条写入在途（默认 `50`）。超时后照常返回并记 warn；写入在后台继续；在途写入满了直接丢弃新记录并计数。 |
 | `PROXY_ERROR_DIAGNOSTICS_SHARED` / `PROXY_INSTANCE_ID` | 多 Proxy Pod 使用 RWX 诊断卷时启用；每个 Pod 使用独立实例目录，管理接口聚合读取。 |
 | `GITHUB_OAUTH_CLIENT_ID` / `GITHUB_OAUTH_SCOPE` | Login 使用的 OpenCode OAuth client 和 Device Flow scope。 |
 | `OPENCODE_VERSION` / `OPENCODE_USER_AGENT` | Login 与 Proxy 请求使用的 OpenCode User-Agent；显式 User-Agent 优先。 |

@@ -126,6 +126,8 @@ Proxy 通过 `dotenv/config` 读取环境变量。未设置时使用 `src/config
 | `PROXY_ERROR_DIAGNOSTICS_MAX_FILE_MB` | `50` / `50` | 否 | 单个诊断文件目标上限 MB；必须为正整数。超大单条记录保持完整。 |
 | `PROXY_ERROR_DIAGNOSTICS_MAX_BODY_KB` | `512` / `512` | 否 | 每个 body（入站请求、上游请求、上游响应各自计算）最多保存的字节数（KiB）。超出时保留开头和结尾各一半，中间换成截断标记；`0` 表示不截断。必须为非负整数。 |
 | `PROXY_ERROR_DIAGNOSTICS_MAX_FILES` | `5` / `5` | 否 | 包含当前文件在内的最大轮转文件数；必须为正整数。 |
+| `PROXY_ERROR_DIAGNOSTICS_WRITE_TIMEOUT_MS` | `3000` / `3000` | 否 | 失败请求最多等诊断写入多少毫秒。超时后照常返回（响应里的 diagnosticId 不变），记一条 `diagnostic-persistence-timeout` warn，写入在后台继续；已有写入超时且仍未完成时，后面的失败请求不再等待。`0` 表示一直等（旧行为）。必须为非负整数。 |
+| `PROXY_ERROR_DIAGNOSTICS_MAX_PENDING_WRITES` | `50` / `50` | 否 | 每个进程在途（排队或正在写）的诊断写入上限。满了直接丢弃新记录，记 `diagnostic-dropped` warn（含累计丢弃数 `droppedWrites`）。必须为正整数。 |
 | `PROXY_ERROR_DIAGNOSTICS_SHARED` | `false` / `false` | 否 | 在多 Pod 共用 RWX 根目录时启用实例隔离写入和聚合读取。 |
 | `PROXY_INSTANCE_ID` | `HOSTNAME` / 空 | 共享诊断模式 | 当前 Pod 的安全目录标识；Kubernetes 建议通过 Downward API 注入 Pod 名。 |
 | `COPILOT_API_BASE_URL` | `https://api.githubcopilot.com` / 同 | 否 | `default` 企业的 Copilot API base URL；GitHub.com 用默认值，GHE.com 为 `https://copilot-api.<sub>.ghe.com`。GHE.com 下未设置时由 `GITHUB_BASE_URL` 推导；显式设置时必须属于同一个 `<sub>.ghe.com`，否则启动失败。 |
@@ -466,6 +468,8 @@ SQLite 是默认的单 Pod 模式，不能把同一个 SQLite 文件以 RWX 方�
 **索引文件**：每个 `diagnostics[.N].log` 旁边有一个同名的 `.idx`（JSON lines，每条记录一行：版本、记录在日志中的字节偏移和长度、列表摘要），与日志一起轮转、一起清除。列表只读 `.idx`，并按文件身份（设备号 + inode）缓存，之后只读新追加的行；详情按偏移只读一条记录，读到的块不匹配（例如恰好遇到别的 Pod 轮转）时重新定位，最多 3 次。`.idx` 不存在或没有覆盖到日志末尾的字节（旧版本写的日志、进程在写日志和写索引之间退出）会按 BEGIN/END 标记扫描一次，结果按文件身份和大小缓存。升级后第一次写入时，如果当前的 `diagnostics.log` 是旧格式（没有 `.idx`），先把它轮转成 `diagnostics.1.log` 再写新文件，因此旧记录不丢失、写入路径也不需要扫描旧文件；代价是最旧的一个文件会提前一次被淘汰。
 
 **body 上限**：每个 body 最多保存 `PROXY_ERROR_DIAGNOSTICS_MAX_BODY_KB`（默认 512 KiB）。超出时保留开头和结尾各一半（UTF-8 不会切断字符），中间是一行 `<<<<< GHCP DIAGNOSTIC BODY TRUNCATED: kept first … and last … bytes, omitted … bytes in between (observed … bytes; …) >>>>>`。`[BODY …]` 行的 `observedBytes` 是实际大小，`storedBytes` 是保存的字节数，`truncated=true`。截断的请求 body 不再写进 curl（curl 末尾注明 `# Body omitted`），因为截断后不能重放。脱敏开启时先脱敏再截断。
+
+**写入时间上限**：失败请求在响应前等待诊断写入，但最多等 `PROXY_ERROR_DIAGNOSTICS_WRITE_TIMEOUT_MS`（默认 3000 ms）。诊断目录不响应时（例如 `hard` 挂载的 NFS 共享不可达，文件调用会一直阻塞），请求在超时后照常返回，diagnosticId 照常写进请求统计和错误摘要，同时记 `diagnostic-persistence-timeout` warn（含 `diagnosticId`、`pendingWrites`、`droppedWrites`），说明这条诊断可能稍后写入或丢失；写入在后台继续，完成后记 `diagnostic-persisted-late` info，失败记 `diagnostic-persistence-failed` error。只要还有超时未完成的写入，后面的失败请求不再等待（它们的写入本来也排在卡住的那条后面）。在途写入数量受 `PROXY_ERROR_DIAGNOSTICS_MAX_PENDING_WRITES`（默认 50）限制，超出的记录直接丢弃并记 `diagnostic-dropped` warn，所以共享长时间不可达也不会让内存里的写入队列无限增长。
 
 ### 6.3 主要领域对象
 

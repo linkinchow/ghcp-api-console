@@ -14,7 +14,7 @@ import {
 import { config } from '../config.js';
 import { Logger } from '../logger.js';
 import { isCredentialHeader, maskCredentialValue } from './credentialMasking.js';
-import { ErrorDiagnosticsStore } from './errorDiagnosticsStore.js';
+import { ErrorDiagnosticsQueueFullError, ErrorDiagnosticsStore } from './errorDiagnosticsStore.js';
 
 const RESPONSE_CAPTURE_LIMIT = 20 * 1024 * 1024;
 const logger = new Logger('error-diagnostics');
@@ -27,7 +27,11 @@ export const errorDiagnosticsStore = new ErrorDiagnosticsStore({
   maxFiles: config.errorDiagnosticsMaxFiles,
   shared: config.errorDiagnosticsShared,
   instanceId: config.errorDiagnosticsInstanceId,
+  maxPendingWrites: config.errorDiagnosticsMaxPendingWrites,
 });
+
+/** Diagnostic writes that outlived the request-path timeout and have not settled yet. */
+let stalledWrites = 0;
 
 export interface ErrorDiagnosticContext {
   identity: string;
@@ -184,15 +188,94 @@ async function persistRecord(
     upstreamResponse: response ? responseDto(response, responseBody) : undefined,
     error: err ? thrownErrorDto(err) : undefined,
   };
-  try {
-    await errorDiagnosticsStore.append(record);
-  } catch (storeError) {
-    logger.error('diagnostic-persistence-failed', 'Failed to persist Copilot upstream error diagnostic', {
-      diagnosticId: id,
-      error: errorMessage(storeError),
-    });
-  }
+  await awaitDiagnosticWrite(id, errorDiagnosticsStore.append(record));
   return id;
+}
+
+type DiagnosticWriteOutcome = { kind: 'written' } | { kind: 'failed'; error: unknown } | { kind: 'timeout' };
+
+/**
+ * Waits for a diagnostic write for at most PROXY_ERROR_DIAGNOSTICS_WRITE_TIMEOUT_MS (0 = no limit),
+ * so a diagnostics directory that stops answering (an unreachable NFS share mounted `hard` blocks
+ * file calls indefinitely) cannot hold the failing request's response. The write keeps running in
+ * the background and its late outcome is logged. While an earlier write is still stalled, later
+ * failures do not wait at all: the store is evidently not answering, and their writes queue behind
+ * the stalled one anyway. The store's maxPendingWrites bounds how many such writes accumulate.
+ */
+async function awaitDiagnosticWrite(diagnosticId: string, write: Promise<void>): Promise<void> {
+  const settled = write.then(
+    (): DiagnosticWriteOutcome => ({ kind: 'written' }),
+    (error: unknown): DiagnosticWriteOutcome => ({ kind: 'failed', error }),
+  );
+  const timeoutMs = config.errorDiagnosticsWriteTimeoutMs;
+  let outcome: DiagnosticWriteOutcome;
+  let waitedMs = timeoutMs;
+  if (timeoutMs <= 0) {
+    outcome = await settled;
+  } else {
+    // A zero-delay timer still lets an already-settled write (such as a queue-full rejection) win.
+    waitedMs = stalledWrites > 0 ? 0 : timeoutMs;
+    let timer: NodeJS.Timeout | undefined;
+    const timedOut = new Promise<DiagnosticWriteOutcome>((resolve) => {
+      timer = setTimeout(() => resolve({ kind: 'timeout' }), waitedMs);
+    });
+    try {
+      outcome = await Promise.race([settled, timedOut]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  if (outcome.kind === 'written') return;
+  if (outcome.kind === 'failed') {
+    logWriteFailure(diagnosticId, outcome.error);
+    return;
+  }
+  stalledWrites += 1;
+  logger.warn(
+    'diagnostic-persistence-timeout',
+    'Error diagnostic write did not finish in time; responding without it. The diagnostic may be written late or not at all.',
+    {
+      diagnosticId,
+      waitedMs,
+      writeTimeoutMs: timeoutMs,
+      stalledWrites,
+      ...writeQueueFields(),
+    },
+  );
+  void settled.then((late) => {
+    stalledWrites -= 1;
+    if (late.kind === 'written') {
+      logger.info('diagnostic-persisted-late', 'Error diagnostic was written after the request had been answered', {
+        diagnosticId,
+        stalledWrites,
+      });
+    } else if (late.kind === 'failed') {
+      logWriteFailure(diagnosticId, late.error);
+    }
+  });
+}
+
+function logWriteFailure(diagnosticId: string, error: unknown): void {
+  if (error instanceof ErrorDiagnosticsQueueFullError) {
+    logger.warn('diagnostic-dropped', 'Error diagnostic dropped because the diagnostics write queue is full', {
+      diagnosticId,
+      ...writeQueueFields(),
+    });
+    return;
+  }
+  logger.error('diagnostic-persistence-failed', 'Failed to persist Copilot upstream error diagnostic', {
+    diagnosticId,
+    error: errorMessage(error),
+  });
+}
+
+function writeQueueFields(): Record<string, number> {
+  const stats = errorDiagnosticsStore.writeStats();
+  return {
+    pendingWrites: stats.pending,
+    droppedWrites: stats.dropped,
+    maxPendingWrites: errorDiagnosticsStore.options.maxPendingWrites ?? 0,
+  };
 }
 
 function requestDto(

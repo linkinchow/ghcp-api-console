@@ -614,7 +614,15 @@ az aks update --resource-group <rg> --name <集群> --enable-secret-rotation --s
 - 共享不可达期间，成功的请求（不写诊断）正常返回（实测 107 ms）。
 - Proxy 保持 Ready、不重启。
 
-原因：Proxy 在请求路径上等待诊断写入完成（`recordHttpFailure` 先写后返回）。挂载参数解决不了，根本解法在 Proxy 代码，例如给写入设上限、超时后不阻塞响应（尚未实现；下面“读写开销”里的改动只让写入不再排在 Console 的读取后面，不解决共享不可达）。共享出问题时可以：
+上表是旧版本的结果。原因：Proxy 在请求路径上等待诊断写入完成（`recordHttpFailure` 先写后返回）。挂载参数解决不了，所以改在 Proxy 代码里：
+
+- 失败请求最多等 `PROXY_ERROR_DIAGNOSTICS_WRITE_TIMEOUT_MS`（默认 3000 ms）。超时后照常返回上游的错误响应，diagnosticId 照常写进请求统计和错误摘要；Proxy 记一条 `diagnostic-persistence-timeout` warn，说明这条诊断可能稍后写入，也可能丢失。写入在后台继续，共享恢复后完成时记 `diagnostic-persisted-late`。
+- 已有写入超时且仍未完成时，后面的失败请求不再等待，直接返回（它们的写入本来也排在卡住的那条后面）。所以共享不可达期间，只有第一个失败请求多等约 3 秒。
+- 每个 Pod 在途（排队或正在写）的诊断写入最多 `PROXY_ERROR_DIAGNOSTICS_MAX_PENDING_WRITES`（默认 50）条。超出的直接丢弃，记 `diagnostic-dropped` warn，日志字段 `droppedWrites` 是累计丢弃数。内存占用因此有上限：每条记录的 body 已按 `MAX_BODY_KB` 截断，50 条约 75 MB 以内（默认 512 KiB，每条最多 3 个 body；Proxy 内存上限 1 Gi）；内存紧张时可以调小。
+- 两个值都可以通过 `GHCP_PROXY_CONFIG_OVERRIDES` 设置，例如 `{"PROXY_ERROR_DIAGNOSTICS_WRITE_TIMEOUT_MS":"2000"}`。`0` 恢复旧行为（一直等）。
+- 单元测试用永远不完成的写入模拟共享挂住，验证了上面三点；尚未在 Azure 上重新做故障注入。
+
+监控上，`diagnostic-persistence-timeout` 或 `diagnostic-dropped` 出现就说明诊断目录不可用。共享出问题时仍可以：
 - 关闭开关（见下），Proxy 滚动回 emptyDir；
 - 或者先把 `GHCP_PROXY_ERROR_DIAGNOSTICS` 设为 `false` 停止收集。
 

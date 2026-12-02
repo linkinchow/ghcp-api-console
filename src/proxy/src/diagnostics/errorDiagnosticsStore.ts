@@ -36,12 +36,32 @@ export interface ErrorDiagnosticsStoreOptions {
   maxFiles: number;
   shared?: boolean;
   instanceId?: string;
+  /**
+   * Appends allowed in flight (queued or writing) at once. When the directory stops responding
+   * (for example an unreachable NFS share mounted `hard`), writes never settle; beyond this limit
+   * new records are dropped and counted instead of piling up in memory. Unset means unbounded.
+   */
+  maxPendingWrites?: number;
+}
+
+export interface ErrorDiagnosticsWriteStats {
+  /** Appends queued or being written right now. */
+  pending: number;
+  /** Appends rejected because the queue was full, since process start. */
+  dropped: number;
 }
 
 export class ErrorDiagnosticsDisabledError extends Error {
   constructor() {
     super('Proxy error diagnostics collection is disabled.');
     this.name = 'ErrorDiagnosticsDisabledError';
+  }
+}
+
+export class ErrorDiagnosticsQueueFullError extends Error {
+  constructor(readonly stats: ErrorDiagnosticsWriteStats) {
+    super(`Proxy error diagnostics write queue is full (${stats.pending} pending); record dropped (${stats.dropped} dropped so far).`);
+    this.name = 'ErrorDiagnosticsQueueFullError';
   }
 }
 
@@ -87,6 +107,8 @@ interface ScanCacheEntry {
  * listing never reads record bodies and a lookup reads exactly one block.
  *
  * Writes (append, rotate, clear) are serialized per process; reads are not queued behind them.
+ * The number of appends in flight can be capped (maxPendingWrites) so a directory that stops
+ * answering cannot grow the queue without bound.
  * A read that races a rotation verifies the block it loaded and retries. Log files written before
  * sidecars existed are scanned once by marker and cached by file identity.
  */
@@ -94,38 +116,59 @@ export class ErrorDiagnosticsStore {
   private writeQueue: Promise<void> = Promise.resolve();
   private indexCache = new Map<string, IndexCacheEntry>();
   private scanCache = new Map<string, ScanCacheEntry>();
+  private pendingAppends = 0;
+  private droppedAppends = 0;
 
   constructor(readonly options: ErrorDiagnosticsStoreOptions) {
     if (this.sharedModeEnabled()) this.sharedInstanceDirectoryPath();
   }
 
+  writeStats(): ErrorDiagnosticsWriteStats {
+    return { pending: this.pendingAppends, dropped: this.droppedAppends };
+  }
+
+  /**
+   * Queues one record. Rejects at once with ErrorDiagnosticsQueueFullError, without queueing, when
+   * maxPendingWrites appends are already in flight.
+   */
   append(record: ProxyErrorDiagnosticRecordDto): Promise<void> {
     if (!this.options.enabled) return Promise.resolve();
-    return this.serializedWrite(async () => {
-      const directory = this.writeDirectory();
-      await mkdir(directory, { recursive: true });
-      const block = formatDiagnosticRecord(record);
-      const blockBytes = Buffer.byteLength(block);
-      const active = this.filePath(directory, 0);
-      const activeIndex = indexPath(active);
-      let activeBytes = await fileSize(active);
-      if (activeBytes > 0 && !await fileExists(activeIndex)) {
-        // A log written before index sidecars existed: freeze it as a rotated, scan-once file.
-        await this.rotate(directory);
-        activeBytes = 0;
-      }
-      let prefix = activeBytes > 0 && !await endsWithNewline(active, activeBytes) ? '\n' : '';
-      if (activeBytes > 0 && activeBytes + Buffer.byteLength(prefix) + blockBytes > this.options.maxFileBytes) {
-        await this.rotate(directory);
-        activeBytes = 0;
-        prefix = '';
-      }
-      if (activeBytes === 0) await rm(activeIndex, { force: true });
-      const offset = activeBytes + Buffer.byteLength(prefix);
-      await appendFile(active, `${prefix}${block}`, 'utf8');
-      const line: IndexLine = { v: INDEX_VERSION, offset, length: blockBytes, summary: toDiagnosticSummary(record) };
-      await appendFile(activeIndex, `${JSON.stringify(line)}\n`, 'utf8');
-    });
+    const limit = this.options.maxPendingWrites;
+    if (limit !== undefined && this.pendingAppends >= limit) {
+      this.droppedAppends += 1;
+      return Promise.reject(new ErrorDiagnosticsQueueFullError(this.writeStats()));
+    }
+    this.pendingAppends += 1;
+    const written = this.serializedWrite(() => this.writeRecord(record));
+    const settle = (): void => { this.pendingAppends -= 1; };
+    written.then(settle, settle);
+    return written;
+  }
+
+  private async writeRecord(record: ProxyErrorDiagnosticRecordDto): Promise<void> {
+    const directory = this.writeDirectory();
+    await mkdir(directory, { recursive: true });
+    const block = formatDiagnosticRecord(record);
+    const blockBytes = Buffer.byteLength(block);
+    const active = this.filePath(directory, 0);
+    const activeIndex = indexPath(active);
+    let activeBytes = await fileSize(active);
+    if (activeBytes > 0 && !await fileExists(activeIndex)) {
+      // A log written before index sidecars existed: freeze it as a rotated, scan-once file.
+      await this.rotate(directory);
+      activeBytes = 0;
+    }
+    let prefix = activeBytes > 0 && !await endsWithNewline(active, activeBytes) ? '\n' : '';
+    if (activeBytes > 0 && activeBytes + Buffer.byteLength(prefix) + blockBytes > this.options.maxFileBytes) {
+      await this.rotate(directory);
+      activeBytes = 0;
+      prefix = '';
+    }
+    if (activeBytes === 0) await rm(activeIndex, { force: true });
+    const offset = activeBytes + Buffer.byteLength(prefix);
+    await appendFile(active, `${prefix}${block}`, 'utf8');
+    const line: IndexLine = { v: INDEX_VERSION, offset, length: blockBytes, summary: toDiagnosticSummary(record) };
+    await appendFile(activeIndex, `${JSON.stringify(line)}\n`, 'utf8');
   }
 
   list(page = 1, pageSize = 25, query: ManagementQuery = {}): Promise<ProxyErrorDiagnosticsListResponse> {
