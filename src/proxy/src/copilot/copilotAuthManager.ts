@@ -22,7 +22,15 @@ import { config } from '../config.js';
 import { directModeEnterprise, requireProxyEnterprise, type ProxyEnterprise } from '../enterprises.js';
 import { Logger } from '../logger.js';
 import type { CopilotAuthContext } from './copilotAuth.js';
+import { CopilotApiError, validateCopilotOauthToken } from './copilotClient.js';
 import { prepareLoginAuthorization } from '../accounts/loginAuthorization.js';
+
+/** What a 401 from an LLM call turned out to mean once GET /models re-checked the same token. */
+export type UpstreamUnauthorizedVerdict = 'invalidated' | 'token_valid' | 'inconclusive';
+type UpstreamTokenCheck = 'token_rejected' | 'token_valid' | 'inconclusive';
+
+/** Bounds the re-check, which holds the client response; a timeout is inconclusive and keeps the token. */
+const UNAUTHORIZED_VERIFY_TIMEOUT_MS = 30_000;
 
 export class CopilotAuthNotReadyError extends Error {
   constructor(
@@ -39,6 +47,7 @@ export class CopilotAuthNotReadyError extends Error {
 class CopilotAuthManager {
   private readonly logger = new Logger('copilot-auth-manager');
   private readonly initializing = new Map<string, { prepared: Promise<void>; completed: Promise<void> }>();
+  private readonly unauthorizedChecks = new Map<string, Promise<UpstreamTokenCheck>>();
 
   async getAuth(identity: string): Promise<CopilotAuthContext> {
     const account = await getAccount(identity);
@@ -105,6 +114,52 @@ class CopilotAuthManager {
 
   invalidate(identity: string, expectedToken: string): Promise<boolean> {
     return invalidateCopilotOauthToken(identity, expectedToken, 'expired');
+  }
+
+  /**
+   * Copilot also answers 401 for request content it rejects (e.g. Responses items produced by another account),
+   * so a 401 from an LLM call clears the credential only once GET /models of the same enterprise confirms that
+   * the token itself is rejected. Concurrent checks of one identity and token share a single GET /models.
+   *
+   * `invalidate` runs only on a confirmed 401. It defaults to the direct-mode account invalidation; a pool lease
+   * passes its fenced member recovery instead. Both are conditional on the expected token, so every request of a
+   * shared check may call it and only the first one clears the credential.
+   */
+  async handleUpstreamUnauthorized(
+    copilot: CopilotAuthContext,
+    invalidate: () => unknown = () => this.invalidate(copilot.identity, copilot.accessToken),
+  ): Promise<UpstreamUnauthorizedVerdict> {
+    const check = await this.checkUnauthorizedToken(copilot);
+    if (check !== 'token_rejected') return check;
+    await invalidate();
+    return 'invalidated';
+  }
+
+  private checkUnauthorizedToken(copilot: CopilotAuthContext): Promise<UpstreamTokenCheck> {
+    const key = [copilot.enterpriseId ?? '', copilot.api, copilot.identity, copilot.accessToken].join('\0');
+    const existing = this.unauthorizedChecks.get(key);
+    if (existing) return existing;
+    const check = this.verifyUnauthorizedToken(copilot).finally(() => {
+      if (this.unauthorizedChecks.get(key) === check) this.unauthorizedChecks.delete(key);
+    });
+    this.unauthorizedChecks.set(key, check);
+    return check;
+  }
+
+  private async verifyUnauthorizedToken(copilot: CopilotAuthContext): Promise<UpstreamTokenCheck> {
+    const fields = { identity: copilot.identity, enterpriseId: copilot.enterpriseId };
+    try {
+      await validateCopilotOauthToken(copilot, AbortSignal.timeout(UNAUTHORIZED_VERIFY_TIMEOUT_MS));
+    } catch (err) {
+      if (err instanceof CopilotApiError && err.status === 401) return 'token_rejected';
+      this.logger.warn('upstream-401-verify-failed', 'Could not verify the OAuth token after an upstream 401; keeping it', {
+        ...fields,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return 'inconclusive';
+    }
+    this.logger.warn('upstream-401-token-valid', 'Upstream answered 401 but the OAuth token is still valid; keeping it', fields);
+    return 'token_valid';
   }
 
   /** New direct-mode identities belong to DIRECT_MODE_ENTERPRISE_ID (design §5.1). */

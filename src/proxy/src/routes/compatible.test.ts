@@ -54,8 +54,10 @@ interface RecordedCall {
 type StubResponder = (call: RecordedCall, count: number) => Response;
 
 interface Harness {
+  identity: string;
   uploads: RecordedCall[];
   upstream: RecordedCall[];
+  models: RecordedCall[];
   send(path: string, body: string | Buffer, headers: Record<string, string>): Promise<Response>;
   postJson(path: string, body: unknown, claudeCodeOptimized?: boolean): Promise<Response>;
 }
@@ -221,15 +223,118 @@ test('estimates count_tokens locally without uploading when Copilot answers 413'
   });
 });
 
+const RESPONSES_BODY = { model: 'gpt-6-luna', input: [{ role: 'user', content: 'Continue.' }] };
+const FOREIGN_ITEM_401: StubResponder = () => new Response(
+  '{"error":{"message":"input item ID does not belong to this connection","code":""}}\n',
+  { status: 401, headers: { 'Content-Type': 'text/plain; charset=utf-8' } },
+);
+const TOKEN_REJECTED_401 = () => new Response('unauthorized: token authentication failed\n', {
+  status: 401,
+  headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+});
+/** The first GET /models fills the model-path cache; later calls are the post-401 token checks. */
+function verifyModels(verify: () => Response): StubResponder {
+  return (_call, count) => count === 1 ? Response.json({ data: MODELS }) : verify();
+}
+
+test('keeps a valid token and reports a content-rejecting upstream 401 as a request error', async (t) => {
+  const invalidate = t.mock.method(copilotAuthManager, 'invalidate', async () => true);
+  await withHarness(t, { upstream: FOREIGN_ITEM_401 }, async (harness) => {
+    const response = await harness.postJson('/responses', RESPONSES_BODY);
+    assert.equal(response.status, 400);
+    const { error } = await response.json() as { error: { type: string; message: string } };
+    assert.equal(error.type, 'invalid_request_error');
+    assert.match(error.message, /input item ID does not belong to this connection\./);
+
+    assert.equal(harness.models.length, 2);
+    assert.equal(harness.models[1]?.headers.get('authorization'), 'Bearer oauth-token');
+    assert.equal(invalidate.mock.callCount(), 0);
+
+    const messages = await harness.postJson('/v1/messages', { model: 'claude-sonnet-4.6', max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] });
+    assert.equal(messages.status, 400);
+    const anthropic = await messages.json() as { type: string; error: { type: string } };
+    assert.equal(anthropic.type, 'error');
+    assert.equal(anthropic.error.type, 'invalid_request_error');
+    assert.equal(invalidate.mock.callCount(), 0);
+  });
+});
+
+test('invalidates the token only when GET /models also rejects it', async (t) => {
+  const invalidate = t.mock.method(copilotAuthManager, 'invalidate', async () => true);
+  await withHarness(t, { upstream: TOKEN_REJECTED_401, models: verifyModels(TOKEN_REJECTED_401) }, async (harness) => {
+    const response = await harness.postJson('/responses', RESPONSES_BODY);
+    assert.equal(response.status, 401);
+    assert.equal(await response.text(), 'unauthorized: token authentication failed\n');
+    assert.deepEqual(invalidate.mock.calls.map((call) => call.arguments), [[harness.identity, 'oauth-token']]);
+  });
+});
+
+test('keeps the token and passes the upstream 401 through when verification is inconclusive', async (t) => {
+  const invalidate = t.mock.method(copilotAuthManager, 'invalidate', async () => true);
+  const failures: Array<() => Response> = [
+    () => new Response('upstream unavailable', { status: 500 }),
+    () => { throw new TypeError('fetch failed'); },
+  ];
+  for (const failure of failures) {
+    await withHarness(t, { upstream: FOREIGN_ITEM_401, models: verifyModels(failure) }, async (harness) => {
+      const response = await harness.postJson('/responses', RESPONSES_BODY);
+      assert.equal(response.status, 401);
+      assert.match(await response.text(), /does not belong to this connection/);
+      assert.equal(harness.models.length, 2);
+    });
+  }
+  assert.equal(invalidate.mock.callCount(), 0);
+});
+
+test('shares one in-flight token check between concurrent upstream 401s', async (t) => {
+  const invalidate = t.mock.method(copilotAuthManager, 'invalidate', async () => true);
+  await withHarness(t, {}, async (harness) => {
+    const auth = { identity: harness.identity, accessToken: 'oauth-token', api: COPILOT_API };
+    const checks = [
+      copilotAuthManager.handleUpstreamUnauthorized(auth),
+      copilotAuthManager.handleUpstreamUnauthorized({ ...auth }),
+    ];
+    assert.deepEqual(await Promise.all(checks), ['token_valid', 'token_valid']);
+    assert.equal(harness.models.length, 1);
+
+    assert.equal(await copilotAuthManager.handleUpstreamUnauthorized(auth), 'token_valid');
+    assert.equal(harness.models.length, 2);
+    // A different token of the same identity is checked on its own.
+    await Promise.all([
+      copilotAuthManager.handleUpstreamUnauthorized(auth),
+      copilotAuthManager.handleUpstreamUnauthorized({ ...auth, accessToken: 'other-token' }),
+    ]);
+    assert.equal(harness.models.length, 4);
+    assert.equal(invalidate.mock.callCount(), 0);
+  });
+});
+
+test('concurrent confirmed 401s share the token check and each apply their own invalidation', async (t) => {
+  const invalidate = t.mock.method(copilotAuthManager, 'invalidate', async () => true);
+  await withHarness(t, { models: () => TOKEN_REJECTED_401() }, async (harness) => {
+    const auth = { identity: harness.identity, accessToken: 'oauth-token', api: COPILOT_API };
+    let custom = 0;
+    const verdicts = await Promise.all([
+      copilotAuthManager.handleUpstreamUnauthorized(auth),
+      copilotAuthManager.handleUpstreamUnauthorized(auth, async () => { custom++; }),
+    ]);
+    assert.deepEqual(verdicts, ['invalidated', 'invalidated']);
+    assert.equal(harness.models.length, 1);
+    assert.equal(custom, 1);
+    assert.deepEqual(invalidate.mock.calls.map((call) => call.arguments), [[harness.identity, 'oauth-token']]);
+  });
+});
+
 async function withHarness(
   t: TestContext,
-  stubs: { upload?: StubResponder; upstream?: StubResponder },
+  stubs: { upload?: StubResponder; upstream?: StubResponder; models?: StubResponder },
   run: (harness: Harness) => Promise<void>,
 ): Promise<void> {
   const identity = `compatible-${randomUUID()}`;
   t.mock.method(copilotAuthManager, 'getAuth', async (id: string) => ({ identity: id, accessToken: 'oauth-token', api: COPILOT_API, attachmentUploadUrl: UPLOAD_URL }));
   const uploads: RecordedCall[] = [];
   const upstream: RecordedCall[] = [];
+  const models: RecordedCall[] = [];
   const server = buildApp().listen(0, '127.0.0.1');
   await once(server, 'listening');
   globalThis.fetch = async (input, init) => {
@@ -239,7 +344,10 @@ async function withHarness(
       uploads.push(call);
       return (stubs.upload ?? createdAttachment)(call, uploads.length);
     }
-    if (request.url === `${COPILOT_API}/models`) return Response.json({ data: MODELS });
+    if (request.url === `${COPILOT_API}/models`) {
+      models.push(call);
+      return stubs.models?.(call, models.length) ?? Response.json({ data: MODELS });
+    }
     if (call.url.origin !== COPILOT_API) throw new Error(`Unexpected fetch to ${request.url}`);
     upstream.push(call);
     return stubs.upstream?.(call, upstream.length) ?? Response.json({ id: 'upstream-ok' });
@@ -255,7 +363,7 @@ async function withHarness(
       'Content-Type': 'application/json',
       'X-Claude-Code-Optimized': String(claudeCodeOptimized),
     });
-    await run({ uploads, upstream, send, postJson });
+    await run({ identity, uploads, upstream, models, send, postJson });
   } finally {
     globalThis.fetch = realFetch;
     await closeServer(server);

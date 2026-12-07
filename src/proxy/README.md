@@ -36,7 +36,7 @@ Proxy 启动时读取一次企业 registry（`ENTERPRISE_REGISTRY_FILE`，可选
 | 账号初始化 | `src/copilot/copilotAuthManager.ts` | 首次访问未知 `identity` 时异步确保 SSO 用户、同步 GH 登录并分配 Copilot seat、创建账号并排队登录任务；请求先返回 202。 |
 | Copilot OAuth 管理 | `src/accounts/copilotOauthTokenImport.ts`、`src/db/accountsRepo.ts` | 支持 `/models` 验证后 CSV 导入、Login 服务写入、失败标记和手动重新授权排队。 |
 | 模型与路径校验 | `src/copilot/copilotClient.ts` | 使用 OAuth bearer 读取 `/models`，判断模型是否适用于当前 API 路径；缓存按 identity 隔离 1 小时，失败时可短期使用旧缓存。 |
-| 请求转发 | `src/routes/compatible.ts` | 使用 OpenCode headers 转发 JSON/SSE 响应；上游 401 时清除 OAuth token 并要求重新授权。 |
+| 请求转发 | `src/routes/compatible.ts` | 使用 OpenCode headers 转发 JSON/SSE 响应；上游 401 时先用同一 token 调该企业的 `GET /models` 复核，确认 token 失效才清除 OAuth token 并要求重新授权（池模式为排队重新授权该成员）。 |
 | 图片上传 | `src/routes/imageContent.ts`、`src/copilot/imageAttachments.ts` | 按端点识别内联 base64 图片，上传到 Copilot 附件 API 后替换为 URL；按 identity 缓存，失败时回退内联。 |
 | 请求统计 | `src/db/requestStatsRepo.ts` | 记录路径、模型、成功/失败、失败原因、输入/输出/cache token；按账号保留最近 N 条。 |
 | 错误诊断 | `src/diagnostics/*` | 保存原始入站请求、实际转发请求和上游错误响应；使用有界轮转的人类可读日志，可选递归脱敏。 |
@@ -212,7 +212,12 @@ X-Internal-Token: <INTERNAL_API_TOKEN>
 
 - Proxy 不在 OpenAI/Anthropic/Responses 之间转换请求体；调用方必须发送目标路径对应的 body；非常简单的透传模式。除 Claude Code 优化模式的预处理外，唯一的改写是在原格式内把内联 base64 图片替换为 Copilot 附件 URL，见[图片上传](#图片上传)。
 - 转发前会检查 `body.model` 是否存在、模型是否支持当前路径；不支持时返回 400。
-- 上游 401 会清除当前 identity 的 OAuth token 并标记为 `expired`；管理员需要重新授权或导入新 token。403 作为 seat/组织策略错误透传，不清除 token。附件上传（自动上传或透传接口）返回的 401 不清除 token，也不触发用户池的重新授权。
+- 上游 401 不一定是 token 失效：Copilot 对部分请求内容也返回 401，例如 Responses 输入中带有其他账号产生的历史条目（`input item ID does not belong to this connection`）。因此 LLM 转发（含 `/v1/messages/count_tokens`）收到 401 时，Proxy 会用同一 token 调一次该账号所属企业的 `GET /models` 复核（同一企业、identity 与 token 的并发复核在进程内合并，结果不缓存；复核最长 30 秒）。直连模式复核的是该 identity 的 token，用户池模式复核的是本次租约池成员的 token：
+  - 复核返回 401：确认 token 失效，原样返回上游 401。直连模式清除该 identity 的 OAuth token 并标记为 `expired`，管理员需要重新授权或导入新 token；用户池模式使该成员的 token 失效、成员转为 `failed`（`upstream_unauthorized`，每小时最多自动修复 3 次，超出为 `oauth_reauth_limit_reached`）并排队自动重新授权，调用方的租约在请求结束后释放，下次请求分配到其他空闲成员。
+  - 复核成功：保留 token，向客户端返回 `400 invalid_request_error`，消息附带上游错误并提示开启新会话或移除相关历史条目（`/v1/messages*` 使用 Anthropic 错误形状）。用户池模式下不使成员失效、不冷却、不触发重新授权，租约保留（与其他失败请求一样不续期）。
+  - 复核因网络错误、超时、5xx 等无法判定：保留 token（池成员不受影响），原样返回上游 401。
+  - 以上情况的诊断记录与请求统计仍记为上游 `HTTP 401`。`GET /v1/models` 及转发前的模型路径检查本身就是 `/models` 调用，返回 401 时直接清除 token（池模式为排队重新授权该成员）。
+- 403 作为 seat/组织策略错误透传，不清除 token。附件上传（自动上传或透传接口）返回的 401 不清除 token，也不触发用户池的重新授权。
 - 未知 identity 会触发初始化并返回 202：`{ error: { code: "account_initializing", ... } }`。多企业版中新 identity 在 `DIRECT_MODE_ENTERPRISE_ID` 企业初始化（direct 模式），请求本身不带企业，见 5.6 节。
 - 不支持的路径返回 404，并列出当前支持路径。
 - 所有 POST 转发都会向 Copilot 发送 `x-initiator`。若入站 `x-initiator` 去除首尾空白并忽略大小写后为 `user` 或 `agent`，Proxy 会优先采用并规范为小写；其他值不会透传，而是回退到请求内容判断。无合法 header 时，Anthropic Messages 的末条 `tool_result`、compact/summary 和自动 `Please continue.`，Chat Completions 的末条 `role:"tool"`，以及 Responses 的末条 `*_call_output` 输入会判为 `agent`，其余请求判为 `user`。该规则同时适用于直接转发和 Claude Code 优化模式。
@@ -340,7 +345,7 @@ curl "http://localhost:3000/copilot/chat/attachments?name=screenshot.png&content
 | `model` 不存在，或不支持当前路径 | `400 invalid_request_error`。 |
 | 当前请求解析为非优化模式时请求 `/v1/messages/count_tokens` | `404 invalid_request_error`，并列出当前支持路径。 |
 | 请求未支持路径，例如 `/v1/files*` | `404 invalid_request_error`；优化模式下 `/v1/files*` 返回 Anthropic 风格 `not_supported`。 |
-| 上游 Copilot 返回 401/403 | 返回对应 `401` / `403`。 |
+| 上游 Copilot 返回 401/403 | 返回对应 `401` / `403`；例外：LLM 转发收到 401 但 `GET /models` 复核 token 有效时，返回 `400 invalid_request_error`（见上文边界说明）。 |
 | 其他上游或转发错误 | 通常返回 `502 api_error`。 |
 
 当 Copilot 上游失败时，Proxy 只在常规控制台输出一行摘要，并提供 `diagnosticId` 与诊断文件关联：

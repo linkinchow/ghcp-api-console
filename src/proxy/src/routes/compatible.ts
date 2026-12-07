@@ -244,6 +244,11 @@ async function handleForward(req: Request, res: Response, path: CopilotApiPath):
     const upstream = await forwardAuthenticated(
       res, identity, path, prepared.body, preparedModel, diagnostics, prepared.forwardOptions,
     );
+    if (upstream.tokenValid) {
+      await sendUpstreamContentRejection(req, res, upstream.response, upstream.request,
+        { ...statIdentity(res, identity), path, model: upstream.canonicalModel }, diagnostics);
+      return;
+    }
     await pipeAndRecord(upstream.response, upstream.request, res, { ...statIdentity(res, identity), path, model: upstream.canonicalModel }, diagnostics, {
       ...prepared.pipeOptions,
       canonicalModel: upstream.canonicalModel,
@@ -282,6 +287,11 @@ async function handleCountTokens(req: Request, res: Response, claudeCodeOptimize
     const upstream = await forwardAuthenticated(
       res, identity, path, prepared.body, preparedModel, diagnostics, prepared.forwardOptions,
     );
+    if (upstream.tokenValid) {
+      await sendUpstreamContentRejection(req, res, upstream.response, upstream.request,
+        { ...statIdentity(res, identity), path, model: upstream.canonicalModel }, diagnostics);
+      return;
+    }
     if (isTokenCountFallbackStatus(upstream.response.status)) {
       await recordTokenCountFallbackFailure(upstream.response, upstream.request, diagnostics);
       const inputTokens = estimateInputTokens(upstream.body);
@@ -362,7 +372,14 @@ async function forwardAuthenticated(
   requestedModel: string,
   diagnostics: ErrorDiagnosticContext,
   options?: ForwardCopilotRequestOptions,
-): Promise<{ response: globalThis.Response; request: PreparedCopilotRequest; body: Record<string, unknown>; canonicalModel: string }> {
+): Promise<{
+  response: globalThis.Response;
+  request: PreparedCopilotRequest;
+  body: Record<string, unknown>;
+  canonicalModel: string;
+  /** Upstream answered 401 but GET /models confirmed the credential: Copilot rejected the request content. */
+  tokenValid: boolean;
+}> {
   const context = poolRequest(res);
   const copilot = await requestAuth(res, identity);
   diagnostics.enterpriseId = copilot.enterpriseId;
@@ -393,9 +410,15 @@ async function forwardAuthenticated(
     await recordFetchFailure(diagnostics, request, err);
     throw err;
   }
+  let tokenValid = false;
   if (response.status === 401) {
-    if (context) await context.store.recoverUnauthorized(context.held, copilot.accessToken);
-    else await copilotAuthManager.invalidate(identity, copilot.accessToken);
+    // Re-checked with the same token against the same enterprise: only a confirmed 401 clears the direct
+    // account's token or schedules the pool member's reauthorization; a valid or unverifiable token is kept.
+    const verdict = await copilotAuthManager.handleUpstreamUnauthorized(
+      copilot,
+      context ? () => context.store.recoverUnauthorized(context.held, copilot.accessToken) : undefined,
+    );
+    tokenValid = verdict === 'token_valid';
   } else if (response.status === 429 && context) {
     await context.store.cool(identity, retryAfterSeconds(response.headers.get('retry-after'), context.options.retryAfterSeconds), context.held);
   }
@@ -403,7 +426,58 @@ async function forwardAuthenticated(
     // No automatic retry: evicting lets the next request re-upload instead of reusing a bad URL.
     evictImageAttachments(identity, attachments.attachmentKeys);
   }
-  return { response, request, body: upstreamBody, canonicalModel: resolved.canonicalId };
+  return { response, request, body: upstreamBody, canonicalModel: resolved.canonicalId, tokenValid };
+}
+
+/**
+ * Upstream answered 401 although GET /models accepted the same token, so Copilot rejected the request content
+ * (e.g. Responses history items produced by another account). The client gets a request error; the upstream
+ * 401 is still recorded in diagnostics and request statistics. A pool member is neither invalidated nor cooled.
+ */
+async function sendUpstreamContentRejection(
+  req: Request,
+  res: Response,
+  upstream: globalThis.Response,
+  upstreamRequest: PreparedCopilotRequest,
+  stat: { identity: string; path: CopilotApiPath; model?: string },
+  diagnostics: ErrorDiagnosticContext,
+): Promise<void> {
+  const context = poolRequest(res);
+  let text = '';
+  let failureReason: string;
+  if (!upstream.body) {
+    failureReason = await recordHttpFailureSummary(diagnostics, upstreamRequest, upstream);
+  } else {
+    try {
+      const body = await readBufferedBody(upstream.body);
+      failureReason = await recordHttpFailureSummary(diagnostics, upstreamRequest, upstream, body.capture);
+      text = body.buffer.toString('utf8');
+    } catch (err) {
+      if (!(err instanceof ResponseStreamReadError)) throw err;
+      const diagnosticId = await recordStreamFailure(diagnostics, upstreamRequest, upstream, err.capture, err.cause);
+      failureReason = `Upstream stream failed (${diagnosticId}): ${errorMessage(err.cause)}`;
+    }
+  }
+  context?.controller.signal.throwIfAborted();
+  if (context) context.upstreamComplete = true;
+  const detail = upstreamErrorMessage(text);
+  const message = 'Copilot rejected the request content with HTTP 401 although the account credential is valid'
+    + (detail ? `: ${detail}${/[.!?。]$/.test(detail) ? '' : '.'}` : '.')
+    + ' The request may carry conversation history (e.g. Responses items) produced by another account; start a new session or remove those items.';
+  sendOpenAiLikeError(req, res, 400, message, 'invalid_request_error');
+  await recordRequestStat({ ...stat, success: false, failureReason });
+}
+
+function upstreamErrorMessage(text: string): string {
+  let message = text.trim();
+  try {
+    const error = recordField(recordField(JSON.parse(message))?.error);
+    const nested = stringField(error?.message)?.trim();
+    if (nested) message = nested;
+  } catch {
+    // Not JSON; keep the raw text.
+  }
+  return message.length > 500 ? `${message.slice(0, 500)}…` : message;
 }
 
 /**

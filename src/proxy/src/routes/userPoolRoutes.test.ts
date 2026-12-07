@@ -28,6 +28,11 @@ let members: string[];
 let upstreamCalls: Array<{ token: string; path: string; body: Record<string, unknown> }>;
 let uploadCalls: Array<{ token: string; url: URL }>;
 let respond: (path: string, body: Record<string, unknown>, signal?: AbortSignal | null) => Response | Promise<Response>;
+/** Authorization header of every GET /models, in order. */
+let modelCalls: string[];
+/** Answers GET /models; `count` is the number of calls made with this token so far, this one included. */
+let respondModels: (token: string, count: number) => Response | Promise<Response>;
+const catalog = () => json({ data: [{ id: 'claude-opus-5.2', capabilities: { endpoints: ['/v1/messages', '/chat/completions', '/responses'] } }] });
 
 beforeEach(async () => {
   Object.assign(process.env, {
@@ -60,6 +65,8 @@ beforeEach(async () => {
   upstreamCalls = [];
   uploadCalls = [];
   respond = (_path, body) => json({ id: 'test', model: 'claude-opus-5.2', content: [{ type: 'text', text: 'ok' }], stream: body.stream });
+  modelCalls = [];
+  respondModels = () => catalog();
   globalThis.fetch = async (input, init) => {
     const url = new URL(String(input));
     if (url.hostname === 'uploads.github.com') {
@@ -67,7 +74,9 @@ beforeEach(async () => {
       return json({ url: `https://github.com/github-copilot/chat/attachments/${randomUUID()}` }, 201);
     }
     if (url.pathname === '/models') {
-      return json({ data: [{ id: 'claude-opus-5.2', capabilities: { endpoints: ['/v1/messages', '/chat/completions', '/responses'] } }] });
+      const token = new Headers(init?.headers).get('authorization') ?? '';
+      modelCalls.push(token);
+      return respondModels(token, modelCalls.filter((call) => call === token).length);
     }
     assert.ok(['/v1/messages', '/v1/messages/count_tokens', '/chat/completions', '/responses'].includes(url.pathname), `Unexpected external call: ${url.pathname}`);
     const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
@@ -102,6 +111,20 @@ async function request(caller = callers[0], path = '/v1/messages', extra: Record
 
 function json(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json', ...headers } });
+}
+
+/** The first GET /models of a token fills the model-path cache; later ones are the post-401 token checks. */
+function verifyWith(verify: () => Response | Promise<Response>): void {
+  respondModels = (_token, count) => count === 1 ? catalog() : verify();
+}
+
+function verificationCalls(token: string): number {
+  return Math.max(0, modelCalls.filter((call) => call === `Bearer ${token}`).length - 1);
+}
+
+function reauthEvents(): number {
+  return (store.events(DEFAULT_ENTERPRISE_ID) as Array<{ action: string }>)
+    .filter((event) => event.action.startsWith('oauth_reauth_')).length;
 }
 
 async function settled(): Promise<void> {
@@ -231,13 +254,15 @@ test('same caller concurrent requests use one exclusive member', async () => {
   assert.equal(store.counts().ready_idle, 1);
 });
 
-test('401 quarantines only the selected member and does not replay generation', async () => {
+test('401 confirmed by GET /models quarantines only the selected member and does not replay generation', async () => {
   respond = () => json({ error: 'unauthorized' }, 401);
+  verifyWith(() => json({ error: 'unauthorized' }, 401));
   const response = await request();
   assert.equal(response.status, 401);
   await response.text();
   await settled();
   assert.equal(upstreamCalls.length, 1);
+  assert.equal(verificationCalls('test-token-0'), 1);
   assert.equal(store.inventory(members[0])?.state, 'failed');
   assert.equal(store.inventory(members[0])?.stage, 'synced');
   assert.equal(store.inventory(members[0])?.attempts, 0);
@@ -283,6 +308,7 @@ test('late 401 cannot invalidate an administrator replacement token or schedule 
     });
     return json({ error: 'old token rejected' }, 401);
   };
+  verifyWith(() => json({ error: 'old token rejected' }, 401));
   const response = await request();
   assert.equal(response.status, 401);
   await response.text();
@@ -291,6 +317,98 @@ test('late 401 cannot invalidate an administrator replacement token or schedule 
   assert.equal((await getAccount(members[0]))?.copilotOauthStatus, 'valid');
   assert.equal(store.inventory(members[0])?.reauth_count, 0);
   assert.equal(store.inventory(members[0])?.stage, 'warmup');
+  assert.equal(verificationCalls('test-token-0'), 1);
+});
+
+test('401 with a member token that GET /models accepts is a 400 request error and leaves the member untouched', async () => {
+  await (await request(callers[0], '/responses')).text();
+  await settled();
+  const lease = store.leases(DEFAULT_ENTERPRISE_ID)[0];
+  const member = lease.member_identity;
+  const token = `test-token-${members.indexOf(member)}`;
+  const before = store.inventory(member)!;
+  respond = () => new Response('{"error":{"message":"input item ID does not belong to this connection","code":""}}', {
+    status: 401, headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+  });
+  for (const path of ['/responses', '/v1/messages']) {
+    const response = await request(callers[0], path);
+    assert.equal(response.status, 400);
+    const body = await response.json() as { error: { type: string; message: string } };
+    assert.equal(body.error.type, 'invalid_request_error');
+    assert.match(body.error.message, /input item ID does not belong to this connection/);
+  }
+  await waitForHoldsToDrain();
+  assert.equal(verificationCalls(token), 2, 'each request re-checks the leased member token');
+  const after = store.inventory(member)!;
+  assert.equal(after.state, 'ready');
+  assert.equal(after.stage, before.stage);
+  assert.equal(after.reauth_count, before.reauth_count);
+  assert.equal(after.cooldown_until, before.cooldown_until);
+  assert.equal(after.generation, before.generation);
+  assert.equal(reauthEvents(), 0);
+  assert.equal((await getAccount(member))?.copilotOauthStatus, 'valid');
+  assert.equal((await getAccount(member))?.copilotOauthToken, token);
+  const [kept] = store.leases(DEFAULT_ENTERPRISE_ID);
+  assert.equal(kept.lease_id, lease.lease_id, 'the caller keeps its lease');
+  assert.equal(kept.expires_at, lease.expires_at, 'a rejected request does not renew the lease');
+  const stats = await listRequestStats(DEFAULT_ENTERPRISE_ID, member);
+  const rejected = stats.filter((stat) => !stat.success);
+  assert.equal(rejected.length, 2);
+  assert.ok(rejected.every((stat) => stat.callerId === callers[0] && stat.leaseId === lease.lease_id));
+  assert.ok(rejected.every((stat) => stat.failureReason?.startsWith('HTTP 401')), 'statistics keep the upstream HTTP 401');
+
+  respond = (_path, body) => json({ id: 'test', model: 'claude-opus-5.2', content: [{ type: 'text', text: 'ok' }], stream: body.stream });
+  const next = await request(callers[0]);
+  assert.equal(next.status, 200);
+  await next.text();
+  assert.equal(upstreamCalls.at(-1)?.token, `Bearer ${token}`, 'the same member keeps serving the caller');
+});
+
+test('401 whose GET /models re-check is inconclusive passes through and keeps the member', async () => {
+  respond = () => json({ error: { message: 'unauthorized' } }, 401);
+  const failures: Array<() => Response> = [
+    () => json({ error: 'unavailable' }, 503),
+    () => { throw new TypeError('fetch failed'); },
+  ];
+  for (const failure of failures) {
+    verifyWith(failure);
+    const response = await request();
+    assert.equal(response.status, 401);
+    assert.deepEqual(await response.json(), { error: { message: 'unauthorized' } });
+  }
+  await waitForHoldsToDrain();
+  assert.equal(verificationCalls('test-token-0'), 2);
+  assert.equal(store.inventory(members[0])?.state, 'ready');
+  assert.equal(store.inventory(members[0])?.reauth_count, 0);
+  assert.equal(reauthEvents(), 0);
+  assert.equal((await getAccount(members[0]))?.copilotOauthStatus, 'valid');
+});
+
+test('concurrent 401s of one member share one GET /models re-check and schedule one reauthorization', async () => {
+  let arrived = 0;
+  let release!: () => void;
+  const barrier = new Promise<void>((resolve) => { release = resolve; });
+  respond = async () => {
+    if (++arrived === 2) release();
+    await barrier;
+    return json({ error: 'unauthorized' }, 401);
+  };
+  verifyWith(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    return json({ error: 'unauthorized' }, 401);
+  });
+  const responses = await Promise.all([request(), request()]);
+  for (const response of responses) {
+    assert.equal(response.status, 401);
+    await response.text();
+  }
+  await waitForHoldsToDrain();
+  assert.equal(verificationCalls('test-token-0'), 1);
+  assert.equal(store.inventory(members[0])?.state, 'failed');
+  assert.equal(store.inventory(members[0])?.reauth_count, 1);
+  assert.equal(reauthEvents(), 1);
+  assert.equal((await getAccount(members[0]))?.copilotOauthStatus, 'expired');
+  assert.equal((await getAccount(members[1]))?.copilotOauthStatus, 'valid');
 });
 
 test('independent admin reauthorization cannot race a managed pool member', async () => {

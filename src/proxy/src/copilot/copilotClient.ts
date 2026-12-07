@@ -166,8 +166,8 @@ async function fetchModels(copilot: CopilotAuthContext, diagnostics?: ErrorDiagn
 }
 
 /** Checks a token against the Copilot API of the account's enterprise. */
-export async function validateCopilotOauthToken(copilot: CopilotAuthContext): Promise<void> {
-  await fetchModels(copilot);
+export async function validateCopilotOauthToken(copilot: CopilotAuthContext, signal?: AbortSignal): Promise<void> {
+  await fetchModels(copilot, undefined, signal);
 }
 
 export function clearModelsCache(identity: string): void {
