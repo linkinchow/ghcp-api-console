@@ -547,7 +547,7 @@ az aks update --resource-group <rg> --name <集群> --enable-secret-rotation --s
 
 | 组件 | 冗余 | 影响 |
 | --- | --- | --- |
-| Proxy | ≥2 副本，按节点分散（`ScheduleAnyway`），PDB `minAvailable: 1` | 单节点 / 单可用区故障时继续服务；租约在 MySQL，任何副本都能服务同一调用方 |
+| Proxy | ≥2 副本，按可用区和节点分散（都是 `ScheduleAnyway`，每个 ReplicaSet 各自分散），PDB `minAvailable: 1` | 单节点 / 单可用区故障时继续服务；租约在 MySQL，任何副本都能服务同一调用方。取值与取舍见第 10.2 节 |
 | SSO、Login、Console | 1 副本（SQLite / JSON），`Recreate` | 节点故障后在其他节点重建，期间几十秒到数分钟不可用：新账号开户、Console 暂停，已有调用方的推理不受影响 |
 | 数据盘 | 默认 `Premium_ZRS` | 区域冗余盘可以挂到同一地域任意可用区的节点，Pod 能跨可用区重建；`Premium_LRS` 固定在一个可用区，该区没有可用节点时 Pod 会一直 Pending。同一时刻只能挂到一个节点 |
 | MySQL | 默认区域冗余高可用 | 自动故障切换；Burstable 不支持 |
@@ -685,6 +685,42 @@ az aks update --resource-group <rg> --name <集群> --enable-secret-rotation --s
 - `sizeLimit` 是驱逐阈值，不预留空间；`1Gi` 对节点没有压力。
 - 共享模式下诊断不再写 emptyDir，`data` 卷基本为空。
 
+### 10.2 Proxy 跨可用区、跨节点分散
+
+**问题**：原来只有一条按节点（`kubernetes.io/hostname`）、`ScheduleAnyway` 的约束，而且滚动更新时旧 Pod 也参与计数。调度第一个新 Pod 时，旧 Pod 所在节点显得“已经有了”，新 Pod 被平衡到别处（例如扩容出来的新节点）；旧 Pod 删除后第二个新 Pod 同样计入旧 Pod，结果两个新 Pod 可能落在同一个节点、同一个可用区。没有可用区约束，`ScheduleAnyway` 也只是打分偏好，更新完成后不会自己纠正。
+
+**做法**：base（`deploy/kubernetes/base/proxy.yaml`）保留节点约束并加 `matchLabelKeys`；AKS 组件（`components/azure-aks/workload-patches.yaml`）再加一条可用区约束。渲染结果：
+
+```yaml
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: topology.kubernetes.io/zone
+    whenUnsatisfiable: ScheduleAnyway
+    labelSelector: { matchLabels: { app.kubernetes.io/name: ghcp-proxy } }
+    matchLabelKeys: [pod-template-hash]
+  - maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway
+    labelSelector: { matchLabels: { app.kubernetes.io/name: ghcp-proxy } }
+    matchLabelKeys: [pod-template-hash]
+```
+
+| 字段 | 取值 | 原因 |
+| --- | --- | --- |
+| `matchLabelKeys` | `[pod-template-hash]` | Deployment 控制器给每个 ReplicaSet 的 Pod 打上不同的 `pod-template-hash`，调度器只和同一 ReplicaSet 的 Pod 比较：第一个新 Pod 位置不限，第二个新 Pod 避开第一个所在的节点和可用区，与旧 Pod 在哪里无关。这是本次问题的主要修复。Kubernetes 1.27 起默认开启 |
+| 可用区约束 | `topology.kubernetes.io/zone`，只在 AKS 组件中 | AKS 节点都带这个标签（不用可用区的节点池为 `0` 等故障域编号）。不放进 base：节点缺少约束中的任何一个 topologyKey 时，调度器对该节点的所有打散约束都不打分，没有 zone 标签的集群（kind、多数自建集群）会因此连跨节点偏好也失去 |
+| 可用区 `whenUnsatisfiable` | `ScheduleAnyway` | 用 `DoNotSchedule` 时，一个可用区暂时没有容量（容量不足、配额、区域故障），或跨区节点池扩容出的节点落在已有 Pod 的可用区，第二个新 Pod 会一直 Pending，滚动更新卡住（`maxUnavailable: 0` 保证旧 Pod 继续服务，但部署脚本等待超时）。user 池是一个跨区的节点池，集群自动伸缩不能指定新节点落在哪个可用区 |
+| 节点 `whenUnsatisfiable` | `ScheduleAnyway` | `DoNotSchedule` 在单个 user 节点时就会卡住：带污点的 system 节点也被算作没有 Proxy 的节点（默认 `nodeTaintsPolicy: Ignore`），第二个 Pod 无处可去；节点升级、排空时被封锁的节点同理 |
+| `minDomains` | 不设 | 只对 `DoNotSchedule` 有效（与 `ScheduleAnyway` 同用会被 API 拒绝），作用是域不够时故意让 Pod Pending 来触发扩容，与“不卡住”的目标相反 |
+| `maxSkew` | 1 | 2 个副本在 2 个可用区时 1 + 1；3 个副本时任意两个区最多差 1 |
+
+**效果与边界**：
+
+- 每次滚动更新（包括 `kubectl rollout restart`）后，只要另一个可用区 / 节点能放下 Pod，两个新 Pod 就分开。打散插件在调度器默认打分中的权重（2）高于资源均衡、镜像本地性（各 1），一般只有别处放不下、或节点间空闲资源差异很大时才会同区 / 同节点。
+- 放不下时照常调度到同一个区或节点，不会卡住；单可用区、不用可用区（`GHCP_AVAILABILITY_ZONES=[]`）、只有一个 user 节点的集群只有一个域，行为与以前相同。
+- 调度器不会移动已经运行的 Pod：节点 / 可用区故障后 Pod 集中到剩下的区，恢复后仍然集中，直到下一次滚动更新。需要立即重新分散时执行 `kubectl rollout restart deployment/ghcp-proxy -n <命名空间>`（逐个替换、不中断），不要手工删除 Pod。
+- 核对：`kubectl get pods -n <命名空间> -l app.kubernetes.io/name=ghcp-proxy -o wide`，再用 `kubectl get nodes -L topology.kubernetes.io/zone` 对照节点所在可用区。
+
 ## 11. 成本驱动（量级，以 Azure 价格计算器为准）
 
 | 项目 | 主要计费因素 | 降本选项 |
@@ -717,7 +753,8 @@ az aks update --resource-group <rg> --name <集群> --enable-secret-rotation --s
 | PowerShell hooks | `azure.test.mjs`（有 pwsh 时） | 语法解析；每条 az 命令都经 `Invoke-Az`（追加 `--subscription`），kubectl 都显式带 kubeconfig |
 | 仓库卫生 | `azure.test.mjs` | 没有订阅 / 租户 / 对象 ID（只有内置角色定义 ID 和全零示例）、公网 IP、真实主机名、本机路径、私钥或令牌 |
 | 共享诊断（离线） | `azure.test.mjs`、`azure-aks.test.mjs` | 通过：开关默认关闭，存储账户、DNS 区域、私有终结点都带条件；FileStorage、关闭公网与共享密钥、NFS 必须传输加密、`NoRootSquash`、软删除，模板中没有任何账户密钥。渲染后静态 PV（NFS、`encryptInTransit`、RWX、Retain、名字带 namespace、默认 `hard` 挂载、没有 `nodeStageSecretRef`）与 PVC 绑定，Proxy 挂载点等于 `PROXY_ERROR_DIAGNOSTICS_DIR`，`PROXY_INSTANCE_ID` 来自 Pod 名，没有额外的 SecretProviderClass 和 NetworkPolicy 放行，其余四个 PVC 仍是 Azure Disk。诊断开关显式写出，与旧的 overrides 冲突、部署管理的键、缺少存储输出、容量 / `data` 卷过小都能识别。`data` 卷在 AKS 上为 `1Gi`，base 不变 |
-| 既有检查 | `node --test deploy/kubernetes/package.test.mjs` | 通过（13 项，未改动） |
+| Proxy 分散（第 10.2 节） | `package.test.mjs`、`azure-aks.test.mjs`、`azure.test.mjs` | 通过：通用 overlay 只有节点约束；AKS overlay 与渲染脚本的输出同时有可用区、节点两条约束，都是 `ScheduleAnyway`、`maxSkew: 1`、`matchLabelKeys: [pod-template-hash]`；SSO、Login、Console 没有打散约束 |
+| 既有检查 | `node --test deploy/kubernetes/package.test.mjs` | 通过（13 项；Proxy 一项加入了打散约束断言） |
 
 **已在 Azure 上执行（2026-10，测试订阅，australiaeast）**：`azd up` 从零部署，四个服务为 r3 镜像。GitHub / GHE.com / Copilot 由集群内 mock 代替（default 与 3 个 GHE.com 企业），不连接真实 GitHub、不调用模型；Login 是真实的 Chromium 登录（经 mock 的 GHE.com 页面与本部署的 SSO SAML）。
 
@@ -764,6 +801,7 @@ az aks update --resource-group <rg> --name <集群> --enable-secret-rotation --s
 - 私有集群、复用 VNet / AKS、Proxy 的 mutual TLS、SSO 或 LiteLLM 端点对外、MySQL 高可用切换、DBA 方式（方式 B）、`azd down`。
 - WAF 托管规则对 SSO 的误报（Console 的页面、登录与推理请求在 `Prevention` 模式下没有误报）；建议首次对外时以 `Detection` 观察。
 - 真实 GitHub 企业（SAML、SCIM、席位、Copilot），按新部署指南在客户环境验证。
+- 第 10.2 节的可用区约束与 `matchLabelKeys` 只做了离线渲染检查，还没有在集群中复测滚动更新后的分布；首次部署后按该节的核对命令确认。
 
 ## 13. 已知限制与待确认
 

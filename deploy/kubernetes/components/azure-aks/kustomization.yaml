@@ -6,7 +6,8 @@
 #   （ghcp-internal、ghcp-proxy、ghcp-sso、ghcp-sso-saml），所以 base 的 secretKeyRef 不变；
 # - ghcp-mysql-ca 由本组件生成：Azure Database for MySQL 文档要求的两个根 CA（公开证书）；
 # - 四个 PVC 使用 StorageClass ghcp-azure-disk（Azure Disk CSI，默认 ZRS，回收策略 Retain）；
-# - SSO、Console 的内部负载均衡 Service（固定内网 IP，作为管理员访问入口和 Application Gateway 后端）。
+# - SSO、Console 的内部负载均衡 Service（固定内网 IP，作为管理员访问入口和 Application Gateway 后端）；
+# - Proxy 在 base 的跨节点约束之外再跨可用区分散（workload-patches.yaml，deploy/azure/README.md 第 10.2 节）。
 # 所有 REPLACE_* 由 deploy/azure/scripts/render-overlay.mjs 按 Bicep 输出替换；手工使用时自行替换。
 apiVersion: kustomize.config.k8s.io/v1alpha1
 kind: Component

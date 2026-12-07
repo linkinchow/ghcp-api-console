@@ -22,6 +22,15 @@ const DIGESTS = {
   console: 'sha256:91a02afbbba6913a81ab252213a632508cd68610cf6d73d99543b6e731f12fb8',
 };
 const SERVICES = Object.keys(DIGESTS);
+// Proxy spread on AKS: nodes (base) and zones (azure-aks component), both soft and per ReplicaSet (sorted by key).
+const PROXY_AKS_SPREAD = ['kubernetes.io/hostname', 'topology.kubernetes.io/zone'].map((topologyKey) => ({
+  maxSkew: 1,
+  topologyKey,
+  whenUnsatisfiable: 'ScheduleAnyway',
+  labelSelector: { matchLabels: { 'app.kubernetes.io/name': 'ghcp-proxy' } },
+  matchLabelKeys: ['pod-template-hash'],
+}));
+const byTopologyKey = (constraints) => [...constraints].sort((a, b) => a.topologyKey.localeCompare(b.topologyKey));
 // Azure Database for MySQL root CAs (Microsoft Learn, TLS how-to, 2026-07-17), SHA-256 cross-checked against two trust stores.
 const MYSQL_CA_FINGERPRINTS = {
   'DigiCert Global Root G2': 'CB:3C:CB:B7:60:31:E5:E0:13:8F:8D:D3:9A:23:F9:DE:47:FF:C3:5E:43:C1:14:4C:EA:27:D4:6A:5A:B1:CB:5F',
@@ -194,7 +203,9 @@ test('base invariants survive the Azure component', () => {
       const deployment = named(objects, 'Deployment', `ghcp-${service}`);
       assert.equal(deployment.spec.replicas, 1);
       assert.deepEqual(deployment.spec.strategy, { type: 'Recreate' });
+      assert.equal(deployment.spec.template.spec.topologySpreadConstraints, undefined, `${service}: one replica, no spread`);
     }
+    assert.deepEqual(byTopologyKey(proxy.spec.template.spec.topologySpreadConstraints), PROXY_AKS_SPREAD);
     const config = named(objects, 'ConfigMap', 'ghcp-proxy-config').data;
     assert.equal(config.MYSQL_SSL_MODE, 'verify-ca');
     assert.equal(config.MYSQL_SSL_CA_PATH, '/run/mysql-ca/ca.pem');

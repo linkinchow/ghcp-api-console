@@ -36,6 +36,12 @@ spec:
         fsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
+      # 跨节点分散（README 第 2 节）：
+      # - matchLabelKeys [pod-template-hash]：每个 ReplicaSet 只和自己的 Pod 比较。不加时滚动更新期间旧 Pod 也被计入，
+      #   新 Pod 会被“平衡”到旧 Pod 不在的节点上，旧 Pod 删除后两个新 Pod 可能落在同一节点。
+      # - ScheduleAnyway：单节点集群、其他节点满载或封锁（升级、排空）时仍能调度，滚动更新不会卡在 Pending。
+      # - 不在 base 加可用区约束：节点缺少 topologyKey 标签时调度器对所有打散约束都不打分（kind、多数自建集群没有
+      #   zone 标签），反而失去跨节点偏好。AKS 组件补了可用区约束（components/azure-aks/workload-patches.yaml）。
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
@@ -43,6 +49,8 @@ spec:
           labelSelector:
             matchLabels:
               app.kubernetes.io/name: ghcp-proxy
+          matchLabelKeys:
+            - pod-template-hash
       # 私有镜像仓库需要时在此补 imagePullSecrets。
       initContainers:
         - name: require-approved-config
