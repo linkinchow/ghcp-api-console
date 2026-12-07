@@ -160,7 +160,7 @@ GitHub 侧的完整操作（含截图）见 [配置手册](../guidance/guidance.
 | `MYSQL_URL` | MySQL：Compose | Secret | 第 3.1 节 |
 | `MYSQL_AUTO_MIGRATE`、`MYSQL_SSL_MODE`、`MYSQL_SSL_CA_PATH`、`MYSQL_CONNECTION_LIMIT` | MySQL | `true`、`verify-ca`、`/run/mysql-ca/ca.pem`、`10` | 第 3.1 节；`verify-ca` 时 CA 路径必填 |
 | `POOL_ACCOUNT_EMAIL_DOMAIN` | 账号池：Compose | `pool.contoso.example.com` | 池账号的邮箱域名（`default.pool.accountDomain`），不是调用方身份。缺少时 Proxy 照常启动，但 `default` 有阻塞项、不会补货。**有池成员后不能修改** |
-| `POOL_WARMUP_MODEL` | 账号池：Compose | `<账号可用的模型>` | 新账号凭据验证使用的模型，缺少时 Proxy 拒绝启动 |
+| `POOL_WARMUP_MODEL` | 账号池：Compose | `<账号可用的模型>` | 新账号凭据验证使用的模型，缺少时 Proxy 拒绝启动。可以写成按顺序尝试的逗号分隔列表；部署后可以随滚动更新更换（配置参考第 2.3 节） |
 | `READY_IDLE_TARGET` | 否 | **`0`** | 全局空闲目标，**只在首次创建设置时生效**，之后在 Console 修改。全新部署建议先设 0，避免一启动就开始真实开户（第 7.5 节） |
 | `POOL_MAX_ACCOUNTS` | 否 | `100` | 只作为 `default` 企业的**初始 cap**（1–10000），之后在 Console 按企业修改 |
 | `CALLER_LEASE_TTL_SECONDS` | 否 | `172800` | 正式租约时长（默认 48 小时），只在首次创建设置时生效，之后在 Console 修改 |
@@ -168,7 +168,7 @@ GitHub 侧的完整操作（含截图）见 [配置手册](../guidance/guidance.
 | `MODELS_ADMIN_GITHUB_LOGIN`、`MODELS_ADMIN_GITHUB_USER_ID`、`MODELS_ADMIN_COPILOT_TOKEN(_FILE)` | 否 | — | 未配置时 Models 页显示 `models_admin_not_configured` |
 | `PROXY_ERROR_DIAGNOSTICS_ENABLED`、`PROXY_ERROR_DIAGNOSTICS_REDACT` | 否 | `false`、`true` | 账号池叠加文件和 K8s 模板关闭诊断并开启脱敏；代码默认是开启且**不脱敏**，自己写清单时要显式设置 |
 
-MySQL 下，`POOL_WARMUP_MODEL`、`PROVISIONAL_LEASE_TTL_SECONDS`、`PREWARM_POLL_SECONDS`、`PREWARM_CONCURRENCY`、`POOL_LOGIN_MAX_PENDING`、`POOL_EXHAUSTED_RETRY_AFTER_SECONDS`、`POOL_REQUEST_TIMEOUT_SECONDS` 写入共享的配置指纹，所有副本必须一致，事后修改需要维护流程（配置清单第 2 节）。请在首次启动前确定。只想放宽推理请求时限时，用独立的 `POOL_INFERENCE_TIMEOUT_SECONDS`（5–600 秒），它不进入指纹。
+MySQL 下，`PROVISIONAL_LEASE_TTL_SECONDS`、`PREWARM_POLL_SECONDS`、`PREWARM_CONCURRENCY`、`POOL_LOGIN_MAX_PENDING`、`POOL_EXHAUSTED_RETRY_AFTER_SECONDS`、`POOL_REQUEST_TIMEOUT_SECONDS` 写入共享的配置指纹，所有副本必须一致，事后修改需要维护流程（配置清单第 2 节）。请在首次启动前确定。只想放宽推理请求时限时，用独立的 `POOL_INFERENCE_TIMEOUT_SECONDS`（5–600 秒），它不进入指纹。`POOL_WARMUP_MODEL` 不进入指纹，以后可以更换：改值后滚动重启 Proxy 即可；从旧镜像（指纹还包含预热模型）升级并同时换模型时，把旧值设到 `POOL_WARMUP_MODEL_PREVIOUS`，步骤和回滚注意事项见[配置参考第 2.3 节](user-pool-configuration-reference.md)。
 
 ### 4.4 SSO
 
