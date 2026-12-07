@@ -3,7 +3,7 @@ import test from 'node:test';
 import type { LoginTaskDto, SsoUserDto } from '@ghcp/shared';
 import type { ProxyAccountRecord } from '../db/storageTypes.js';
 import { CopilotApiError, CopilotModelPathError, type CopilotApiPath } from '../copilot/copilotClient.js';
-import type { PoolConfig } from './config.js';
+import { warmupModels, type PoolConfig } from './config.js';
 import {
   ProvisionFailure,
   realProvisioner,
@@ -24,7 +24,7 @@ installDefaultPoolDomain(options.accountDomain);
 const createdAt = '2026-01-01T00:00:00.000Z';
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 
-function fixture(stage = 'new') {
+function fixture(stage = 'new', config: PoolConfig = options) {
   let row: ProvisionInventory = {
     identity: 'alex001', enterprise_id: 'default', ordinal: 0, state: 'provisioning', stage,
     attempt_id: 'worker-attempt',
@@ -55,6 +55,8 @@ function fixture(stage = 'new') {
   let modelRequest: unknown;
   let modelError: Error | undefined;
   let supportedPath: CopilotApiPath = '/v1/messages';
+  let availableModel = (_model: string): boolean => true;
+  const resolutions: string[] = [];
   let warmPath: string | undefined;
   let warmBody: Record<string, unknown> | undefined;
   let fenced = false;
@@ -119,7 +121,7 @@ function fixture(stage = 'new') {
     if (path.startsWith('/api/tasks/')) return json(tasks.find((task) => path.endsWith(task.id)), tasks.length ? 200 : 404);
     assert.fail(`Unexpected mock request ${method} ${path}`);
   };
-  const adapter = realProvisioner({ now: () => Date.now() }, options, {
+  const adapter = realProvisioner({ now: () => Date.now() }, config, {
     fetch: fetchMock,
     getAccount: async () => ({ ...account }),
     createAccount: async (input) => { account = { ...account, ...input }; return { ...account }; },
@@ -132,8 +134,10 @@ function fixture(stage = 'new') {
     invalidateToken: async () => { invalidations++; return true; },
     resolveModel: async (_auth, path, model, _diagnostics, signal) => {
       if (modelError) throw modelError;
+      resolutions.push(`${model} ${path}`);
+      assert.ok(warmupModels(config).includes(model));
+      if (!availableModel(model)) throw new CopilotModelPathError('unknown warmup model');
       if (path !== supportedPath) throw new CopilotModelPathError('unsupported warmup path');
-      assert.equal(model, options.warmupModel);
       assert.ok(signal);
       modelRequest = model;
       return { requestedId: model, canonicalId: model, upstreamId: 'upstream-test-model', model: { id: model }, supportedPaths: ['/v1/messages'] };
@@ -159,6 +163,8 @@ function fixture(stage = 'new') {
     begins: () => begins, warms: () => warms, invalidations: () => invalidations,
     warmBody: () => warmBody, modelRequest: () => modelRequest, warmPath: () => warmPath,
     supportedPath: (path: CopilotApiPath) => { supportedPath = path; },
+    availableModel: (fn: (model: string) => boolean) => { availableModel = fn; },
+    resolutions: () => resolutions,
     modelError: (error: Error) => { modelError = error; },
   };
 }
@@ -221,6 +227,31 @@ test('warmup supports chat and Responses models from live capabilities without a
     if (path === '/responses') assert.equal(f.warmBody()?.input, 'Reply OK');
     else assert.ok(f.warmBody()?.messages);
   }
+});
+
+test('POOL_WARMUP_MODEL lists are tried in order; the first model that resolves on any path is used', async () => {
+  const listed = { ...options, warmupModel: 'retired-model, current-model,later-model' };
+  const f = fixture('warmup', listed);
+  f.availableModel((model) => model !== 'retired-model');
+  f.supportedPath('/chat/completions');
+  f.warmResponse(() => json({ choices: [{ message: { role: 'assistant', content: 'OK' } }] }));
+  await f.advance();
+  assert.equal(f.row().state, 'ready');
+  assert.equal(f.modelRequest(), 'current-model');
+  assert.equal(f.warmPath(), '/chat/completions');
+  assert.deepEqual(f.resolutions(), ['retired-model /v1/messages', 'retired-model /chat/completions',
+    'retired-model /responses', 'current-model /v1/messages', 'current-model /chat/completions']);
+
+  const single = fixture('warmup');
+  await single.advance();
+  assert.equal(single.modelRequest(), options.warmupModel);
+  assert.deepEqual(single.resolutions(), [`${options.warmupModel} /v1/messages`]);
+
+  const none = fixture('warmup', listed);
+  none.availableModel(() => false);
+  await rejectsCode(none.advance(), 'warmup_model_unavailable');
+  assert.equal(none.resolutions().length, 9);
+  assert.equal(none.warms(), 0);
 });
 
 test('never adopts an existing same-name SSO user, even with the expected email', async () => {

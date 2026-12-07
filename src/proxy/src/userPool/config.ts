@@ -14,7 +14,16 @@ export interface PoolConfig {
   prewarmConcurrency?: number;
   loginMaxPending?: number;
   retryAfterSeconds: number;
+  /**
+   * POOL_WARMUP_MODEL as configured (trimmed): one model, or an ordered comma-separated list. The provisioner
+   * verifies a new credential with the first one that resolves (`warmupModels`). Not a shared invariant.
+   */
   warmupModel: string;
+  /**
+   * POOL_WARMUP_MODEL_PREVIOUS, when set: earlier warmup values. MySQL only uses them to upgrade a stored pool
+   * fingerprint that still covered the warmup model (mysqlMigrations.ts). Absent when unset.
+   */
+  previousWarmupModels?: string[];
   requestTimeoutMs: number;
 }
 
@@ -56,6 +65,9 @@ export function readPoolConfig(env: NodeJS.ProcessEnv): PoolConfig {
   const maxAccounts = integer('POOL_MAX_ACCOUNTS', defaults.maxAccounts, 1, NAME_CAPACITY);
   const warmupModel = env.POOL_WARMUP_MODEL?.trim() ?? '';
   if (!warmupModel) throw new Error('POOL_WARMUP_MODEL is required in caller-lease mode');
+  readModelList(warmupModel, 'POOL_WARMUP_MODEL');
+  const previous = env.POOL_WARMUP_MODEL_PREVIOUS?.trim() ?? '';
+  const previousWarmupModels = previous ? readModelList(previous, 'POOL_WARMUP_MODEL_PREVIOUS') : undefined;
 
   return {
     ...defaults,
@@ -63,6 +75,8 @@ export function readPoolConfig(env: NodeJS.ProcessEnv): PoolConfig {
     idleTarget,
     maxAccounts,
     warmupModel,
+    // Only present when set: offline tools compare configurations key by key.
+    ...(previousWarmupModels ? { previousWarmupModels } : {}),
     leaseSeconds: integer('CALLER_LEASE_TTL_SECONDS', defaults.leaseSeconds, 60, 2592000),
     provisionalSeconds: integer('PROVISIONAL_LEASE_TTL_SECONDS', defaults.provisionalSeconds, 10, 3600),
     pollMs: integer('PREWARM_POLL_SECONDS', defaults.pollMs / 1000, 1, 3600) * 1000,
@@ -71,6 +85,18 @@ export function readPoolConfig(env: NodeJS.ProcessEnv): PoolConfig {
     retryAfterSeconds: integer('POOL_EXHAUSTED_RETRY_AFTER_SECONDS', defaults.retryAfterSeconds, 1, 3600),
     requestTimeoutMs: integer('POOL_REQUEST_TIMEOUT_SECONDS', defaults.requestTimeoutMs / 1000, 5, 600) * 1000,
   };
+}
+
+/** An ordered, comma-separated model list. Every entry must be non-empty after trimming. */
+function readModelList(raw: string, key: string): string[] {
+  const models = raw.split(',').map((model) => model.trim());
+  if (models.some((model) => !model)) throw new Error(`Invalid ${key}: empty model name in the list`);
+  return models;
+}
+
+/** The warmup models in the order the provisioner tries them. A single value is a one-element list. */
+export function warmupModels(options: Pick<PoolConfig, 'warmupModel'>): string[] {
+  return options.warmupModel.split(',').map((model) => model.trim()).filter(Boolean);
 }
 
 /**

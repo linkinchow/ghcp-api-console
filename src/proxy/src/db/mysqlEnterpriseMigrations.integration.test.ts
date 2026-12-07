@@ -5,7 +5,7 @@ import test from 'node:test';
 import { createPool, type Pool, type PoolConnection, type RowDataPacket } from 'mysql2/promise';
 import { DEFAULT_ENTERPRISE_ID, type EnterpriseId } from '@ghcp/shared';
 import type { PoolConfig } from '../userPool/config.js';
-import { POOL_SCHEMA_MIGRATION, poolConfigFingerprint,
+import { legacyPoolConfigFingerprints, POOL_SCHEMA_MIGRATION, poolConfigFingerprint,
   singleEnterprisePoolConfigFingerprint } from '../userPool/mysqlMigrations.js';
 import { accountName } from '../userPool/names.js';
 import { ENTERPRISE_MIGRATION_IDS } from './enterpriseMigrationIds.js';
@@ -222,6 +222,68 @@ test('management reads and SSO-user deletion stay inside one enterprise', { skip
     assert.ok(await storage.getAccount('default-user'), 'the same SSO user in another enterprise is untouched');
   });
 });
+
+test('an r4 database upgrades with a changed warmup model when POOL_WARMUP_MODEL_PREVIOUS names the old one', { skip },
+  async () => {
+    await withDatabase(async (db) => {
+      await createR4Database(db);
+      const changed = { ...options, warmupModel: 'synthetic-next' };
+      await assert.rejects(startPool(db, true, changed), /Pool configuration differs between Proxy replicas/);
+      assert.equal(await storedPoolFingerprint(db), singleEnterprisePoolConfigFingerprint(options));
+      await startPool(db, true, { ...changed, previousWarmupModels: [options.warmupModel] });
+      assert.equal(await storedPoolFingerprint(db), poolConfigFingerprint(options));
+    });
+  });
+
+async function startPool(db: Pool, autoMigrate: boolean, config: PoolConfig): Promise<void> {
+  const storage = new MysqlStorage(db, 2, autoMigrate, [seed]);
+  await storage.initialize();
+  await storage.userPool(config);
+}
+
+/** A database whose pool fingerprint was stored by an earlier image, which still covered the warmup model. */
+async function withEarlierImageFingerprint(db: Pool, warmupModel: string): Promise<void> {
+  await startProxy(db);
+  const [legacy] = legacyPoolConfigFingerprints({ ...options, warmupModel });
+  await db.query('UPDATE user_pool_settings SET config_fingerprint = ? WHERE id = 1', [legacy]);
+}
+
+test('an earlier image fingerprint is upgraded on start, in both migration modes', { skip }, async () => {
+  for (const autoMigrate of [true, false]) {
+    await withDatabase(async (db) => {
+      await withEarlierImageFingerprint(db, options.warmupModel);
+      const recorder = recordStatements(db);
+      await startPool(db, autoMigrate, options);
+      recorder.restore();
+      assert.equal(await storedPoolFingerprint(db), poolConfigFingerprint(options));
+      if (!autoMigrate) assert.deepEqual(recorder.statements.filter(isDdl), []);
+    });
+  }
+});
+
+test('a rolling update changes the warmup model: concurrent replicas upgrade once, mismatches still fail', { skip },
+  async () => {
+    for (const autoMigrate of [true, false]) {
+      await withDatabase(async (db) => {
+        await withEarlierImageFingerprint(db, 'synthetic-old');
+        const before = await storedPoolFingerprint(db);
+        const next = { ...options, warmupModel: 'synthetic-next' };
+        await assert.rejects(startPool(db, autoMigrate, next),
+          /Pool configuration differs between Proxy replicas/, 'the old model must be named');
+        await assert.rejects(startPool(db, autoMigrate, { ...next, pollMs: 6000,
+          previousWarmupModels: ['synthetic-old'] }), /Pool configuration differs between Proxy replicas/);
+        assert.equal(await storedPoolFingerprint(db), before, 'a failed start changes nothing');
+
+        const replica = { ...next, previousWarmupModels: ['synthetic-old'] };
+        await Promise.all([0, 1, 2].map(() => startPool(db, autoMigrate, replica)));
+        assert.equal(await storedPoolFingerprint(db), poolConfigFingerprint(options));
+        // Afterwards the warmup model is free: any value starts, with or without the previous list.
+        await startPool(db, autoMigrate, { ...options, warmupModel: 'synthetic-any' });
+        // An earlier image computes the legacy value, which no longer matches.
+        assert.notEqual(await storedPoolFingerprint(db), legacyPoolConfigFingerprints(replica)[0]);
+      });
+    }
+  });
 
 async function withDatabase(run: (db: Pool) => Promise<void>): Promise<void> {
   const url = new URL(mysqlUrl!);

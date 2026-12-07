@@ -23,7 +23,7 @@ import {
 } from '../copilot/copilotClient.js';
 import { getStorage } from '../db/connection.js';
 import type { CreateAccountInput, ProxyAccountRecord } from '../db/storageTypes.js';
-import type { PoolConfig } from './config.js';
+import { warmupModels, type PoolConfig } from './config.js';
 import type { Inventory } from './store.js';
 import type { Awaitable, PoolStore, WorkerCredentialMutation } from './storage.js';
 
@@ -410,18 +410,21 @@ export function realProvisioner(
       };
       let resolved: ResolvedCopilotModel | undefined;
       let path: CopilotApiPath = '/v1/messages';
-      for (const candidate of ['/v1/messages', '/chat/completions', '/responses'] as const) {
-        try {
-          resolved = await deps.resolveModel(auth, candidate, options.warmupModel, undefined, context.signal);
-          path = candidate;
-          break;
-        } catch (error) {
-          if (error instanceof CopilotApiError && error.status === 401) {
-            await context.checkpoint({ stage: 'synced', task_id: null, oauth_attempt_id: null });
-            await mutate(row, context, { type: 'invalidate', expectedToken: account.copilotOauthToken });
-            throw new ProvisionFailure('warmup_http_401');
+      // POOL_WARMUP_MODEL is an ordered list: the first model that resolves on any path verifies the credential.
+      models: for (const model of warmupModels(options)) {
+        for (const candidate of ['/v1/messages', '/chat/completions', '/responses'] as const) {
+          try {
+            resolved = await deps.resolveModel(auth, candidate, model, undefined, context.signal);
+            path = candidate;
+            break models;
+          } catch (error) {
+            if (error instanceof CopilotApiError && error.status === 401) {
+              await context.checkpoint({ stage: 'synced', task_id: null, oauth_attempt_id: null });
+              await mutate(row, context, { type: 'invalidate', expectedToken: account.copilotOauthToken });
+              throw new ProvisionFailure('warmup_http_401');
+            }
+            if (!(error instanceof CopilotModelPathError)) throw error;
           }
-          if (!(error instanceof CopilotModelPathError)) throw error;
         }
       }
       if (!resolved) throw new ProvisionFailure('warmup_model_unavailable');

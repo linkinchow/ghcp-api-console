@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { normalizeCaller, readPoolConfig, UserPoolError } from './config.js';
+import { normalizeCaller, readPoolConfig, UserPoolError, warmupModels } from './config.js';
 
 const enabledEnv = {
   ACCOUNT_ROUTING_MODE: 'caller-lease',
@@ -65,6 +65,28 @@ test('account domain is configurable and strictly validates DNS labels', () => {
     assert.throws(() => readPoolConfig({ ...enabledEnv, POOL_ACCOUNT_EMAIL_DOMAIN: domain }), /email domain/);
   }
   assert.throws(() => readPoolConfig({ ...enabledEnv, POOL_WARMUP_MODEL: ' ' }), /POOL_WARMUP_MODEL/);
+});
+
+test('POOL_WARMUP_MODEL is one model or an ordered list; POOL_WARMUP_MODEL_PREVIOUS is optional', () => {
+  const single = readPoolConfig({ ...enabledEnv, POOL_WARMUP_MODEL: ' test-model ' });
+  assert.equal(single.warmupModel, 'test-model');
+  assert.deepEqual(warmupModels(single), ['test-model']);
+  assert.equal('previousWarmupModels' in single, false, 'unset: no key, so configurations compare as before');
+  const listed = readPoolConfig({ ...enabledEnv, POOL_WARMUP_MODEL: 'model-b, model-a ,model-c' });
+  assert.equal(listed.warmupModel, 'model-b, model-a ,model-c', 'kept as configured: earlier fingerprints used it');
+  assert.deepEqual(warmupModels(listed), ['model-b', 'model-a', 'model-c']);
+  for (const value of [',', 'model-a,', ',model-a', 'model-a,,model-b', 'model-a, ,model-b']) {
+    assert.throws(() => readPoolConfig({ ...enabledEnv, POOL_WARMUP_MODEL: value }), /Invalid POOL_WARMUP_MODEL/);
+  }
+  const previous = readPoolConfig({ ...enabledEnv, POOL_WARMUP_MODEL_PREVIOUS: ' old-a, old-b ' });
+  assert.deepEqual(previous.previousWarmupModels, ['old-a', 'old-b']);
+  assert.equal('previousWarmupModels' in readPoolConfig({ ...enabledEnv, POOL_WARMUP_MODEL_PREVIOUS: ' ' }), false);
+  for (const value of [',', 'old-a,', 'old-a,,old-b']) {
+    assert.throws(() => readPoolConfig({ ...enabledEnv, POOL_WARMUP_MODEL_PREVIOUS: value }),
+      /Invalid POOL_WARMUP_MODEL_PREVIOUS/);
+  }
+  assert.equal('previousWarmupModels' in readPoolConfig({ POOL_WARMUP_MODEL_PREVIOUS: ',' }), false,
+    'direct mode ignores it');
 });
 
 test('integer options reject coercion and respect all bounds', () => {
