@@ -1,18 +1,20 @@
 import type { Request } from 'express';
+import { config } from '../config.js';
 import {
   getAnthropicModelProfile,
   type AnthropicModelProfile,
 } from './anthropicModelProfiles.js';
 import { containsImageContent } from './imageContent.js';
 import { AUTOMATIC_CONTINUE_PROMPT, resolveRequestIntent } from './requestIntent.js';
+import { isDangerousToolUseBeta } from './safeguards.js';
 
 export interface ClaudeCodeForwardOptions {
   claudeCodeOptimized: true;
   anthropicVersion: string;
   anthropicBeta?: string;
   visionRequest: boolean;
-  initiator?: 'user' | 'agent';
-  interactionType?: string;
+  initiator: 'user' | 'agent';
+  interactionType: string;
 }
 
 export interface ClaudeCodePreflightError {
@@ -59,7 +61,7 @@ export function prepareClaudeCodeMessagesRequest(
 ): ClaudeCodePreparedRequest {
   const prepared = preprocessClaudeCodeMessagesBody(body);
   const profile = getAnthropicModelProfile(stringField(prepared.model) ?? '');
-  const intent = resolveRequestIntent('/v1/messages', prepared, req.get('x-initiator'));
+  const intent = resolveRequestIntent('/v1/messages', prepared, (name) => req.get(name));
   const unsupportedTool = firstWebSearchToolType(prepared);
 
   return {
@@ -163,7 +165,7 @@ function addBetaValues(betas: Set<string>, value: unknown): void {
 }
 
 function isAllowedAnthropicBeta(beta: string): boolean {
-  return ALLOWED_ANTHROPIC_BETAS.has(beta);
+  return ALLOWED_ANTHROPIC_BETAS.has(beta) || (config.safeguardsMode === 'off' && isDangerousToolUseBeta(beta));
 }
 
 function matchesAnyPattern(value: string, patterns: readonly string[]): boolean {

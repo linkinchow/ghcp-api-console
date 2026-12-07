@@ -39,6 +39,12 @@ export interface ProxyConfig {
   errorDiagnosticsWriteTimeoutMs: number;
   /** Diagnostic appends allowed in flight per process; further records are dropped and counted. */
   errorDiagnosticsMaxPendingWrites: number;
+  /** Claude Code auto-mode safeguards handling: classifier, strip, or off (passthrough). */
+  safeguardsMode: 'classifier' | 'strip' | 'off';
+  /** Optional explicit Copilot model ID for safeguards evaluation; auto-selected when omitted. */
+  safeguardsClassifierModel?: string;
+  /** Timeout in seconds for a single safeguards classifier call. */
+  safeguardsTimeoutSeconds: number;
   opencodeUserAgent: string;
   githubApiVersion: string;
 }
@@ -77,6 +83,9 @@ export const config: ProxyConfig = {
   maxRequestBodyBytes: readPositiveInteger(process.env.PROXY_MAX_REQUEST_BODY_MB, 64) * 1024 * 1024,
   errorDiagnosticsWriteTimeoutMs: readNonNegativeInteger(process.env.PROXY_ERROR_DIAGNOSTICS_WRITE_TIMEOUT_MS, 3000),
   errorDiagnosticsMaxPendingWrites: readPositiveInteger(process.env.PROXY_ERROR_DIAGNOSTICS_MAX_PENDING_WRITES, 50),
+  safeguardsMode: readSafeguardsMode(process.env.PROXY_SAFEGUARDS_MODE),
+  safeguardsClassifierModel: readOptionalString(process.env.PROXY_SAFEGUARDS_CLASSIFIER_MODEL),
+  safeguardsTimeoutSeconds: readSafeguardsTimeoutSeconds(process.env.PROXY_SAFEGUARDS_TIMEOUT_SECONDS),
   opencodeUserAgent: readOptionalString(process.env.OPENCODE_USER_AGENT)
     ?? `opencode/${readOptionalString(process.env.OPENCODE_VERSION) ?? '1.0.0'}`,
   githubApiVersion: readOptionalString(process.env.GITHUB_API_VERSION) ?? '2026-06-01',
@@ -145,6 +154,23 @@ function readImageUploadMode(value: string | undefined): ProxyConfig['imageUploa
   const normalized = value?.trim().toLowerCase() || 'always';
   if (normalized === 'always' || normalized === 'auto' || normalized === 'off') return normalized;
   throw new Error(`Invalid PROXY_IMAGE_UPLOAD_MODE "${value}". Expected "always", "auto", or "off".`);
+}
+
+function readSafeguardsMode(value: string | undefined): ProxyConfig['safeguardsMode'] {
+  const normalized = value?.trim().toLowerCase() || 'classifier';
+  if (normalized === 'classifier' || normalized === 'strip' || normalized === 'off') return normalized;
+  throw new Error(`Invalid PROXY_SAFEGUARDS_MODE "${value}". Expected "classifier", "strip", or "off".`);
+}
+
+/** Bounded like the pool request budgets (at most 600 s); the request's own deadline still caps each call. */
+function readSafeguardsTimeoutSeconds(value: string | undefined): number {
+  const raw = value?.trim();
+  if (!raw) return 25;
+  const seconds = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(seconds) || seconds < 1 || seconds > 600) {
+    throw new Error(`Invalid PROXY_SAFEGUARDS_TIMEOUT_SECONDS "${value}". Expected an integer from 1 to 600.`);
+  }
+  return seconds;
 }
 
 function readOptionalString(value: string | undefined): string | undefined {
