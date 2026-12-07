@@ -146,9 +146,12 @@ caller-lease 启动要求 API_KEY、INTERNAL_API_TOKEN 非空。普通字符串�
 | --- | --- | --- | --- |
 | `PROXY_ERROR_DIAGNOSTICS_ENABLED` | `true` | 布尔 | 保存错误诊断；可能包含请求/响应内容 |
 | `PROXY_ERROR_DIAGNOSTICS_DIR` | `./data/error-diagnostics` | 可写目录 | 诊断文件位置，不随 DB_PATH 自动改变 |
-| **`PROXY_ERROR_DIAGNOSTICS_REDACT`** | **`false`** | 布尔 | 是否脱敏；生产应特别审查默认不脱敏的风险 |
+| **`PROXY_ERROR_DIAGNOSTICS_REDACT`** | **`false`** | 布尔 | 是否脱敏；生产应特别审查默认不脱敏的风险。凭据 header 不论取值都只保存掩码 |
 | `PROXY_ERROR_DIAGNOSTICS_MAX_FILE_MB` | `50` | 正整数，实际单位MiB | 单文件轮转阈值；超大单条记录可能超出阈值 |
 | `PROXY_ERROR_DIAGNOSTICS_MAX_FILES` | `5` | 正整数 | 包括当前文件的保留数量；共享模式按实例目录轮转 |
+| `PROXY_ERROR_DIAGNOSTICS_MAX_BODY_KB` | `512` | 非负整数，单位 KiB | 每个 body 最多保存的字节数；超出时保留首尾各一半并标注截断；`0` 不截断 |
+| `PROXY_ERROR_DIAGNOSTICS_WRITE_TIMEOUT_MS` | `3000` | 非负整数，单位毫秒 | 失败请求最多等诊断写入的时间；超时后照常返回 diagnosticId 并记 warn，写入在后台继续；`0` 一直等 |
+| `PROXY_ERROR_DIAGNOSTICS_MAX_PENDING_WRITES` | `50` | 正整数 | 每个进程在途（排队或正在写）的诊断写入上限；满了直接丢弃新记录并计数 |
 | `PROXY_ERROR_DIAGNOSTICS_SHARED` | `false` | 布尔 | 共享卷场景按实例隔离目录，不会替你创建共享存储 |
 | `PROXY_INSTANCE_ID` | HOSTNAME，否则proxy | 路径安全标识，最终≤120字符 | 共享诊断实例标识，需要每个写入者唯一 |
 | `HOSTNAME` | 未设置时回退proxy | 通常容器平台注入 | PROXY_INSTANCE_ID 的后备来源 |

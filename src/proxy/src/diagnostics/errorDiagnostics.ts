@@ -13,7 +13,8 @@ import {
 } from '@ghcp/shared';
 import { config } from '../config.js';
 import { Logger } from '../logger.js';
-import { ErrorDiagnosticsStore } from './errorDiagnosticsStore.js';
+import { isCredentialHeader, maskCredentialValue } from './credentialMasking.js';
+import { ErrorDiagnosticsQueueFullError, ErrorDiagnosticsStore } from './errorDiagnosticsStore.js';
 
 const RESPONSE_CAPTURE_LIMIT = 20 * 1024 * 1024;
 const BASE64_ELISION_THRESHOLD = 4096;
@@ -29,7 +30,11 @@ export const errorDiagnosticsStore = new ErrorDiagnosticsStore({
   maxFiles: config.errorDiagnosticsMaxFiles,
   shared: config.errorDiagnosticsShared,
   instanceId: config.errorDiagnosticsInstanceId,
+  maxPendingWrites: config.errorDiagnosticsMaxPendingWrites,
 });
+
+/** Diagnostic writes that outlived the request-path timeout and have not settled yet. */
+let stalledWrites = 0;
 
 export interface ErrorDiagnosticContext {
   identity: string;
@@ -186,15 +191,94 @@ async function persistRecord(
     upstreamResponse: response ? responseDto(response, responseBody) : undefined,
     error: err ? thrownErrorDto(err) : undefined,
   };
-  try {
-    await errorDiagnosticsStore.append(record);
-  } catch (storeError) {
-    logger.error('diagnostic-persistence-failed', 'Failed to persist Copilot upstream error diagnostic', {
-      diagnosticId: id,
-      error: errorMessage(storeError),
-    });
-  }
+  await awaitDiagnosticWrite(id, errorDiagnosticsStore.append(record));
   return id;
+}
+
+type DiagnosticWriteOutcome = { kind: 'written' } | { kind: 'failed'; error: unknown } | { kind: 'timeout' };
+
+/**
+ * Waits for a diagnostic write for at most PROXY_ERROR_DIAGNOSTICS_WRITE_TIMEOUT_MS (0 = no limit),
+ * so a diagnostics directory that stops answering (an unreachable NFS share mounted `hard` blocks
+ * file calls indefinitely) cannot hold the failing request's response. The write keeps running in
+ * the background and its late outcome is logged. While an earlier write is still stalled, later
+ * failures do not wait at all: the store is evidently not answering, and their writes queue behind
+ * the stalled one anyway. The store's maxPendingWrites bounds how many such writes accumulate.
+ */
+async function awaitDiagnosticWrite(diagnosticId: string, write: Promise<void>): Promise<void> {
+  const settled = write.then(
+    (): DiagnosticWriteOutcome => ({ kind: 'written' }),
+    (error: unknown): DiagnosticWriteOutcome => ({ kind: 'failed', error }),
+  );
+  const timeoutMs = config.errorDiagnosticsWriteTimeoutMs;
+  let outcome: DiagnosticWriteOutcome;
+  let waitedMs = timeoutMs;
+  if (timeoutMs <= 0) {
+    outcome = await settled;
+  } else {
+    // A zero-delay timer still lets an already-settled write (such as a queue-full rejection) win.
+    waitedMs = stalledWrites > 0 ? 0 : timeoutMs;
+    let timer: NodeJS.Timeout | undefined;
+    const timedOut = new Promise<DiagnosticWriteOutcome>((resolve) => {
+      timer = setTimeout(() => resolve({ kind: 'timeout' }), waitedMs);
+    });
+    try {
+      outcome = await Promise.race([settled, timedOut]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  if (outcome.kind === 'written') return;
+  if (outcome.kind === 'failed') {
+    logWriteFailure(diagnosticId, outcome.error);
+    return;
+  }
+  stalledWrites += 1;
+  logger.warn(
+    'diagnostic-persistence-timeout',
+    'Error diagnostic write did not finish in time; responding without it. The diagnostic may be written late or not at all.',
+    {
+      diagnosticId,
+      waitedMs,
+      writeTimeoutMs: timeoutMs,
+      stalledWrites,
+      ...writeQueueFields(),
+    },
+  );
+  void settled.then((late) => {
+    stalledWrites -= 1;
+    if (late.kind === 'written') {
+      logger.info('diagnostic-persisted-late', 'Error diagnostic was written after the request had been answered', {
+        diagnosticId,
+        stalledWrites,
+      });
+    } else if (late.kind === 'failed') {
+      logWriteFailure(diagnosticId, late.error);
+    }
+  });
+}
+
+function logWriteFailure(diagnosticId: string, error: unknown): void {
+  if (error instanceof ErrorDiagnosticsQueueFullError) {
+    logger.warn('diagnostic-dropped', 'Error diagnostic dropped because the diagnostics write queue is full', {
+      diagnosticId,
+      ...writeQueueFields(),
+    });
+    return;
+  }
+  logger.error('diagnostic-persistence-failed', 'Failed to persist Copilot upstream error diagnostic', {
+    diagnosticId,
+    error: errorMessage(error),
+  });
+}
+
+function writeQueueFields(): Record<string, number> {
+  const stats = errorDiagnosticsStore.writeStats();
+  return {
+    pendingWrites: stats.pending,
+    droppedWrites: stats.dropped,
+    maxPendingWrites: errorDiagnosticsStore.options.maxPendingWrites ?? 0,
+  };
 }
 
 function requestDto(
@@ -239,15 +323,9 @@ function bodyDto(
     const textual = isTextContentType(contentType) && !isEncodedContent(contentEncoding);
     const data = body.buffer.toString(textual ? 'utf8' : 'base64');
     const elided = elidable ? elideBase64Json(data) : undefined;
-    if (elided !== undefined) return jsonBodyDto(body, elided);
-    return {
-      encoding: textual ? 'utf8' : 'base64',
-      data,
-      byteLength: body.byteLength,
-      capturedByteLength: body.buffer.byteLength,
-      truncated: body.truncated,
-      complete: body.complete,
-    };
+    // Elide inline base64 images first, then cap what is left (PROXY_ERROR_DIAGNOSTICS_MAX_BODY_KB).
+    if (elided !== undefined) return cappedBodyDto(Buffer.from(elided, 'utf8'), 'utf8', body.byteLength, true, false);
+    return cappedBodyDto(body.buffer, textual ? 'utf8' : 'base64', body.byteLength, body.complete, body.truncated);
   }
   if (!body.complete || body.truncated) {
     return unavailableBody(body, 'Body unavailable because incomplete or truncated content cannot be safely redacted.');
@@ -257,21 +335,79 @@ function bodyDto(
   }
   try {
     const redacted = redactSensitiveValue(JSON.parse(body.buffer.toString('utf8')));
-    return jsonBodyDto(body, JSON.stringify(elidable ? elideBase64Payloads(redacted) : redacted));
+    const data = JSON.stringify(elidable ? elideBase64Payloads(redacted) : redacted);
+    return cappedBodyDto(Buffer.from(data, 'utf8'), 'utf8', body.byteLength, true, false);
   } catch {
     return unavailableBody(body, 'Body unavailable because JSON content could not be safely parsed for redaction.');
   }
 }
 
-function jsonBodyDto(body: CapturedResponseBody, data: string): ProxyErrorDiagnosticBodyDto {
+/**
+ * Stores at most PROXY_ERROR_DIAGNOSTICS_MAX_BODY_KB of a body: the first and last halves are kept
+ * around an explicit marker so the request shape (model, tools, system prompt) and the latest
+ * messages stay readable while multi-megabyte bodies no longer exhaust the rotation budget.
+ * byteLength keeps the observed size; capturedByteLength is the number of body bytes stored.
+ */
+export function cappedBodyDto(
+  buffer: Buffer,
+  encoding: 'utf8' | 'base64',
+  observedBytes: number,
+  complete: boolean,
+  alreadyTruncated: boolean,
+  maxBytes = config.errorDiagnosticsMaxBodyBytes,
+): ProxyErrorDiagnosticBodyDto {
+  if (maxBytes <= 0 || buffer.byteLength <= maxBytes) {
+    return {
+      encoding,
+      data: buffer.toString(encoding),
+      byteLength: observedBytes,
+      capturedByteLength: buffer.byteLength,
+      truncated: alreadyTruncated,
+      complete,
+    };
+  }
+  const headLimit = Math.ceil(maxBytes / 2);
+  const tailLimit = maxBytes - headLimit;
+  const headEnd = encoding === 'utf8' ? utf8BoundaryAtOrBefore(buffer, headLimit) : headLimit;
+  const tailStart = encoding === 'utf8'
+    ? utf8BoundaryAtOrAfter(buffer, buffer.byteLength - tailLimit)
+    : buffer.byteLength - tailLimit;
+  const head = buffer.subarray(0, headEnd);
+  const tail = buffer.subarray(tailStart);
+  const storedBytes = head.byteLength + tail.byteLength;
+  const marker = [
+    '',
+    '',
+    `<<<<< GHCP DIAGNOSTIC BODY TRUNCATED: kept first ${head.byteLength} and last ${tail.byteLength} bytes, `
+      + `omitted ${buffer.byteLength - storedBytes} bytes in between (observed ${observedBytes} bytes; `
+      + `PROXY_ERROR_DIAGNOSTICS_MAX_BODY_KB=${Math.round(maxBytes / 1024)}) >>>>>`,
+    '',
+    '',
+  ].join('\n');
   return {
-    encoding: 'utf8',
-    data,
-    byteLength: body.byteLength,
-    capturedByteLength: Buffer.byteLength(data),
-    truncated: false,
-    complete: true,
+    encoding,
+    data: `${head.toString(encoding)}${marker}${tail.toString(encoding)}`,
+    byteLength: observedBytes,
+    capturedByteLength: storedBytes,
+    truncated: true,
+    complete,
   };
+}
+
+function utf8BoundaryAtOrBefore(buffer: Buffer, index: number): number {
+  let boundary = index;
+  while (boundary > 0 && isUtf8Continuation(buffer[boundary])) boundary -= 1;
+  return boundary;
+}
+
+function utf8BoundaryAtOrAfter(buffer: Buffer, index: number): number {
+  let boundary = index;
+  while (boundary < buffer.byteLength && isUtf8Continuation(buffer[boundary])) boundary += 1;
+  return boundary;
+}
+
+function isUtf8Continuation(byte: number | undefined): boolean {
+  return byte !== undefined && (byte & 0xc0) === 0x80;
 }
 
 function unavailableBody(body: CapturedResponseBody, unavailableReason: string): ProxyErrorDiagnosticBodyDto {
@@ -348,11 +484,13 @@ function describeBase64(payload: string): string {
 }
 
 function diagnosticHeaders(headers: HttpHeaderPair[]): HttpHeaderPair[] {
-  if (!config.errorDiagnosticsRedact) return headers.map((header) => ({ ...header }));
-  return headers.map((header) => ({
-    name: header.name,
-    value: isSensitiveHeader(header.name) ? '<redacted>' : header.value,
-  }));
+  return headers.map((header) => {
+    if (config.errorDiagnosticsRedact && isSensitiveHeader(header.name)) {
+      return { name: header.name, value: '<redacted>' };
+    }
+    if (isCredentialHeader(header.name)) return { name: header.name, value: maskCredentialValue(header.value) };
+    return { ...header };
+  });
 }
 
 function rawHeadersToPairs(rawHeaders: string[]): HttpHeaderPair[] {

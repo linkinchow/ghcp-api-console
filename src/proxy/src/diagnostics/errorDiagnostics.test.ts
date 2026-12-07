@@ -14,6 +14,7 @@ import { pipeAndRecord, recordTokenCountFallbackFailure } from '../routes/compat
 import { buildApp, captureRawRequestBody } from '../server.js';
 import {
   DiagnosticBodyCapture,
+  cappedBodyDto,
   createErrorDiagnosticContext,
   errorDiagnosticsStore,
   recordHttpFailure,
@@ -55,7 +56,11 @@ test('writes readable headers, pretty JSON bodies, and curl commands without bas
     assert.match(stored.content, /x-duplicate: second/);
     assert.match(stored.content, /"input": "original"/);
     assert.match(stored.content, /## Actual upstream request/);
-    assert.ok(stored.content.includes(`Authorization: ${prepared.headers.Authorization}`));
+    assert.match(stored.content, /^Authorization: Bearer <masked sha256:[0-9a-f]{8}>$/m);
+    assert.match(stored.content, /  -H 'Authorization: Bearer <masked sha256:[0-9a-f]{8}>'/);
+    assert.ok(!stored.content.includes('upstream-value'));
+    assert.ok(!stored.content.includes('Bearer inbound-value'));
+    assert.match(stored.content, /"token": "inbound-value"/, 'bodies stay raw when REDACT=false');
     assert.match(stored.content, /X-Request-Id: [0-9a-f-]{36}/);
     assert.match(stored.content, /"input": "transformed"/);
     assert.match(stored.content, /"message": "rate limited"/);
@@ -106,6 +111,109 @@ test('bounds diagnostic response capture and reports truncation metadata', () =>
   assert.equal(result.buffer.byteLength, 20 * 1024 * 1024);
   assert.equal(result.truncated, true);
   assert.equal(result.complete, true);
+});
+
+test('masks every credential header and its curl rendering even when redaction is off', async () => {
+  await withDiagnosticsStore(false, async () => {
+    const request = fakeRequest(Buffer.from('{"model":"gpt-5"}'), [
+      'Host', 'localhost:3000',
+      'Content-Type', 'application/json',
+      'Authorization', 'Bearer proxy-api-key-value',
+      'Proxy-Authorization', 'Basic proxy-basic-value',
+      'Cookie', 'session=cookie-value',
+      'X-Api-Key', 'x-api-key-value',
+      'api-key', 'azure-api-key-value',
+      'X-Ratelimit-Remaining-Tokens', '42',
+    ]);
+    const context = createErrorDiagnosticContext(request, 'alice', '/responses', 'gpt-5');
+    const prepared = prepareCopilotRequest(
+      { identity: 'alice', accessToken: 'gho_upstream-oauth-value', api: 'https://api.githubcopilot.com' },
+      '/responses',
+      { model: 'gpt-5' },
+    );
+    const diagnosticId = await recordHttpFailure(
+      context,
+      prepared,
+      new Response('{"error":"boom"}', {
+        status: 500,
+        headers: { 'Content-Type': 'application/json', 'Set-Cookie': 'upstream=set-cookie-value' },
+      }),
+      undefined,
+    );
+    const stored = await errorDiagnosticsStore.get(diagnosticId);
+
+    assert.ok(stored);
+    for (const secret of [
+      'proxy-api-key-value', 'proxy-basic-value', 'cookie-value', 'x-api-key-value',
+      'azure-api-key-value', 'gho_upstream-oauth-value', 'set-cookie-value',
+    ]) {
+      assert.ok(!stored.content.includes(secret), `${secret} must not be stored`);
+    }
+    assert.match(stored.content, /^Proxy-Authorization: Basic <masked sha256:[0-9a-f]{8}>$/m);
+    assert.match(stored.content, /^X-Api-Key: <masked sha256:[0-9a-f]{8}>$/m);
+    assert.match(stored.content, /^set-cookie: <masked sha256:[0-9a-f]{8}>$/m);
+    assert.match(stored.content, /^X-Ratelimit-Remaining-Tokens: 42$/m, 'non-credential headers stay readable');
+    assert.match(stored.content, /  -H 'Cookie: <masked sha256:[0-9a-f]{8}>'/);
+  });
+});
+
+test('caps stored body bytes with a head and tail around a truncation marker', async () => {
+  const originalLimit = config.errorDiagnosticsMaxBodyBytes;
+  config.errorDiagnosticsMaxBodyBytes = 1024;
+  try {
+    await withDiagnosticsStore(false, async () => {
+      const largeBody = Buffer.from(JSON.stringify({ model: 'gpt-5', input: `HEAD-MARK${'x'.repeat(8000)}TAIL-MARK` }));
+      const request = fakeRequest(largeBody);
+      const context = createErrorDiagnosticContext(request, 'alice', '/responses', 'gpt-5');
+      const prepared = prepareCopilotRequest(
+        { identity: 'alice', accessToken: 'upstream-value', api: 'https://api.githubcopilot.com' },
+        '/responses',
+        JSON.parse(largeBody.toString()) as Record<string, unknown>,
+      );
+      const responseBody = Buffer.from(`{"error":"${'y'.repeat(3000)}"}`);
+      const capture = new DiagnosticBodyCapture();
+      capture.add(responseBody);
+      const diagnosticId = await recordHttpFailure(
+        context,
+        prepared,
+        new Response(responseBody, { status: 400, headers: { 'Content-Type': 'application/json' } }),
+        capture.result(true),
+      );
+      const stored = await errorDiagnosticsStore.get(diagnosticId);
+
+      assert.ok(stored);
+      assert.equal(stored.inboundRequestBodyBytes, largeBody.byteLength);
+      assert.equal(stored.upstreamResponseBodyBytes, responseBody.byteLength);
+      assert.match(stored.content, new RegExp(`observedBytes=${largeBody.byteLength}, storedBytes=1024, complete=true, truncated=true`));
+      assert.match(stored.content, new RegExp(`observedBytes=${responseBody.byteLength}, storedBytes=1024, complete=true, truncated=true`));
+      assert.match(stored.content, /<<<<< GHCP DIAGNOSTIC BODY TRUNCATED: kept first 512 and last 512 bytes, omitted \d+ bytes in between/);
+      assert.match(stored.content, /HEAD-MARK/);
+      assert.match(stored.content, /TAIL-MARK/);
+      assert.match(stored.content, /# Body omitted: the stored copy is truncated \(1024 of \d+ bytes kept\)/);
+      assert.ok(Buffer.byteLength(stored.content) < 8 * 1024, 'record stays small');
+    });
+  } finally {
+    config.errorDiagnosticsMaxBodyBytes = originalLimit;
+  }
+});
+
+test('body cap keeps UTF-8 characters whole and supports base64 and disabled caps', () => {
+  const text = Buffer.from(`${'中'.repeat(100)}`);
+  const capped = cappedBodyDto(text, 'utf8', text.byteLength, true, false, 100);
+  assert.equal(capped.truncated, true);
+  assert.ok(capped.capturedByteLength <= 100);
+  assert.ok(!capped.data?.includes('�'), 'no broken multi-byte characters');
+  assert.equal(capped.byteLength, 300);
+
+  const binary = Buffer.alloc(4096, 7);
+  const cappedBinary = cappedBodyDto(binary, 'base64', binary.byteLength, true, false, 1024);
+  assert.equal(cappedBinary.encoding, 'base64');
+  assert.equal(cappedBinary.capturedByteLength, 1024);
+  assert.match(cappedBinary.data ?? '', /GHCP DIAGNOSTIC BODY TRUNCATED/);
+
+  const uncapped = cappedBodyDto(binary, 'base64', binary.byteLength, true, false, 0);
+  assert.equal(uncapped.truncated, false);
+  assert.equal(uncapped.capturedByteLength, binary.byteLength);
 });
 
 test('redacts sensitive JSON and headers in the readable log', async () => {
@@ -388,6 +496,172 @@ test('persists token-count fallback upstream errors before returning a local est
     assert.match(stored?.content ?? '', /"error": "not implemented"/);
   });
 });
+
+test('a diagnostic write that never finishes does not hold the failure response past the write timeout', async (t) => {
+  await withDiagnosticsStore(false, async () => {
+    const warnings = captureWarnings(t);
+    const timeoutMs = 200;
+    const originalTimeout = config.errorDiagnosticsWriteTimeoutMs;
+    const originalAppend = errorDiagnosticsStore.append;
+    // Simulates an unreachable hard-mounted NFS share: the file call never returns.
+    const hung = deferred();
+    let appendCalls = 0;
+    errorDiagnosticsStore.append = () => {
+      appendCalls += 1;
+      return hung.promise;
+    };
+    config.errorDiagnosticsWriteTimeoutMs = timeoutMs;
+    try {
+      const identity = `hung-write-${randomUUID()}`;
+      const context = createErrorDiagnosticContext(fakeRequest(Buffer.from('{"model":"gpt-5"}')), identity, '/responses', 'gpt-5');
+      const prepared = prepareCopilotRequest(
+        { identity, accessToken: 'upstream-value', api: 'https://api.githubcopilot.com' },
+        '/responses',
+        { model: 'gpt-5' },
+      );
+      const client = recordingResponse();
+      const started = Date.now();
+      await pipeAndRecord(
+        new Response('{"error":"bad gateway"}', { status: 502, headers: { 'Content-Type': 'application/json' } }),
+        prepared,
+        client.res,
+        { identity, path: '/responses', model: 'gpt-5' },
+        context,
+      );
+      const firstElapsed = Date.now() - started;
+      assert.equal(client.statusCode, 502, 'the client still gets the upstream status');
+      assert.ok(client.sentAt !== undefined, 'the failure response was sent');
+      assert.ok(firstElapsed >= timeoutMs - 20, `waited for the write timeout (${firstElapsed} ms)`);
+      assert.ok(firstElapsed < timeoutMs + 2000, `did not wait for the hung write (${firstElapsed} ms)`);
+      const [stat] = await listRequestStats(DEFAULT_ENTERPRISE_ID, identity, 10);
+      const diagnosticId = /\[ref: ([a-f0-9-]{36})\]$/.exec(stat?.failureReason ?? '')?.[1];
+      assert.ok(diagnosticId, 'the diagnosticId is still returned to the caller');
+      const timeoutWarning = warnings.find((line) => line.includes('diagnostic-persistence-timeout'));
+      assert.ok(timeoutWarning, 'a warn log says the diagnostic may be missing');
+      assert.ok(timeoutWarning.includes(diagnosticId));
+
+      // While that write is still stalled, a later failure does not wait for the timeout again.
+      const secondStarted = Date.now();
+      const secondId = await recordHttpFailure(
+        context,
+        prepared,
+        new Response('{"error":"still failing"}', { status: 503, headers: { 'Content-Type': 'application/json' } }),
+      );
+      const secondElapsed = Date.now() - secondStarted;
+      assert.match(secondId, /^[a-f0-9-]{36}$/);
+      assert.notEqual(secondId, diagnosticId);
+      assert.ok(secondElapsed < timeoutMs / 2, `later failure answered without waiting (${secondElapsed} ms)`);
+      assert.equal(appendCalls, 2);
+      assert.equal(warnings.filter((line) => line.includes('diagnostic-persistence-timeout')).length, 2);
+    } finally {
+      errorDiagnosticsStore.append = originalAppend;
+      config.errorDiagnosticsWriteTimeoutMs = originalTimeout;
+      hung.resolve();
+      await settleBackgroundWrites();
+    }
+  });
+});
+
+test('bounds the diagnostics write queue while writes are stalled and drops the excess', async (t) => {
+  await withDiagnosticsStore(false, async () => {
+    const warnings = captureWarnings(t);
+    const originalTimeout = config.errorDiagnosticsWriteTimeoutMs;
+    const originalMaxPending = errorDiagnosticsStore.options.maxPendingWrites;
+    const droppedBefore = errorDiagnosticsStore.writeStats().dropped;
+    // Hold the store's real write queue, as a write blocked on an unreachable share would.
+    const queue = errorDiagnosticsStore as unknown as { writeQueue: Promise<void> };
+    const gate = deferred();
+    queue.writeQueue = gate.promise;
+    config.errorDiagnosticsWriteTimeoutMs = 100;
+    errorDiagnosticsStore.options.maxPendingWrites = 2;
+    try {
+      const context = createErrorDiagnosticContext(
+        fakeRequest(Buffer.from('{"model":"gpt-5"}')),
+        `bounded-queue-${randomUUID()}`,
+        '/responses',
+        'gpt-5',
+      );
+      const prepared = prepareCopilotRequest(
+        { identity: context.identity, accessToken: 'upstream-value', api: 'https://api.githubcopilot.com' },
+        '/responses',
+        { model: 'gpt-5' },
+      );
+      const ids: string[] = [];
+      const elapsed: number[] = [];
+      for (let index = 0; index < 6; index += 1) {
+        const started = Date.now();
+        ids.push(await recordHttpFailure(
+          context,
+          prepared,
+          new Response(`{"error":"failure ${index}"}`, { status: 502, headers: { 'Content-Type': 'application/json' } }),
+        ));
+        elapsed.push(Date.now() - started);
+      }
+      assert.equal(new Set(ids).size, 6, 'every failure still gets its own diagnosticId');
+      assert.ok(elapsed.slice(1).every((ms) => ms < 50), `only the first failure waits: ${elapsed.join(', ')} ms`);
+      assert.deepEqual(errorDiagnosticsStore.writeStats(), { pending: 2, dropped: droppedBefore + 4 });
+      const dropped = warnings.filter((line) => line.includes('diagnostic-dropped'));
+      assert.equal(dropped.length, 4);
+      assert.ok(ids.slice(2).every((id) => dropped.some((line) => line.includes(id))));
+
+      // Once the share answers again the queued writes land late; the dropped ones never do.
+      gate.resolve();
+      await settleBackgroundWrites();
+      assert.equal(errorDiagnosticsStore.writeStats().pending, 0);
+      const listed = await errorDiagnosticsStore.list(1, 10);
+      assert.deepEqual(new Set(listed.items.map((item) => item.id)), new Set(ids.slice(0, 2)));
+    } finally {
+      gate.resolve();
+      errorDiagnosticsStore.options.maxPendingWrites = originalMaxPending;
+      config.errorDiagnosticsWriteTimeoutMs = originalTimeout;
+      await settleBackgroundWrites();
+    }
+  });
+});
+
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolvePromise!: () => void;
+  const promise = new Promise<void>((resolveDeferred) => { resolvePromise = resolveDeferred; });
+  return { promise, resolve: resolvePromise };
+}
+
+function captureWarnings(t: { mock: { method: (target: object, name: string, impl: (...args: unknown[]) => void) => unknown } }): string[] {
+  const lines: string[] = [];
+  t.mock.method(console, 'warn', (...args: unknown[]) => { lines.push(args.map(String).join(' ')); });
+  return lines;
+}
+
+/** Lets released background writes finish and their late-outcome handlers run. */
+async function settleBackgroundWrites(): Promise<void> {
+  for (let attempt = 0; attempt < 200 && errorDiagnosticsStore.writeStats().pending > 0; attempt += 1) {
+    await new Promise((resolveWait) => setTimeout(resolveWait, 5));
+  }
+  await new Promise((resolveWait) => setImmediate(resolveWait));
+}
+
+function recordingResponse(): { res: ExpressResponse; readonly statusCode: number | undefined; readonly sentAt: number | undefined } {
+  let statusCode: number | undefined;
+  let sentAt: number | undefined;
+  const markSent = (): void => { sentAt ??= Date.now(); };
+  const response = {
+    status: (code: number) => { statusCode = code; return response; },
+    setHeader: () => response,
+    write: () => { markSent(); return true; },
+    send: () => { markSent(); return response; },
+    end: () => { markSent(); return response; },
+    json: () => { markSent(); return response; },
+    type: () => response,
+    get statusCode() { return statusCode; },
+    set statusCode(code: number | undefined) { statusCode = code; },
+    get headersSent() { return sentAt !== undefined; },
+    get writableEnded() { return false; },
+  };
+  return {
+    res: response as unknown as ExpressResponse,
+    get statusCode() { return statusCode; },
+    get sentAt() { return sentAt; },
+  };
+}
 
 async function withDiagnosticsStore(redacted: boolean, run: () => Promise<void>): Promise<void> {
   const original = {

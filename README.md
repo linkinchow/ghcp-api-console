@@ -221,8 +221,10 @@ cp .env.example .env
 | `REQUEST_STATS_PER_ACCOUNT_LIMIT` | 每个 identity 保留的请求统计数；代码、Compose fallback 和环境变量示例均默认为 `2`。 |
 | `PROXY_ERROR_DIAGNOSTICS_ENABLED` | 是否保存 Copilot 上游失败现场；默认 `true`。 |
 | `PROXY_ERROR_DIAGNOSTICS_DIR` | 人类可读诊断日志目录；Compose 默认 `/data/error-diagnostics`，位于 `proxy-data` volume。 |
-| `PROXY_ERROR_DIAGNOSTICS_REDACT` | 是否脱敏诊断中的敏感 headers 和 JSON 字段；默认 `false`，即保留原始凭据和请求内容。 |
+| `PROXY_ERROR_DIAGNOSTICS_REDACT` | 是否脱敏诊断中的敏感 headers 和 JSON 字段；默认 `false`，即保留原始请求内容。凭据 header（`Authorization`、`Proxy-Authorization`、`Cookie`、`Set-Cookie`、`X-Api-Key`、`api-key`、`X-Internal-Token`）不论是否脱敏都只保存掩码（含 curl 命令）。 |
 | `PROXY_ERROR_DIAGNOSTICS_MAX_FILE_MB` / `PROXY_ERROR_DIAGNOSTICS_MAX_FILES` | 轮转上限；默认每文件 `50 MB`、保留 `5` 个文件。 |
+| `PROXY_ERROR_DIAGNOSTICS_MAX_BODY_KB` | 每个 body 最多保存的 KiB，默认 `512`；超出时保留开头和结尾各一半并标注截断，`0` 表示不截断。 |
+| `PROXY_ERROR_DIAGNOSTICS_WRITE_TIMEOUT_MS` / `PROXY_ERROR_DIAGNOSTICS_MAX_PENDING_WRITES` | 失败请求最多等诊断写入多少毫秒（默认 `3000`，`0` 表示一直等），以及最多允许多少条写入在途（默认 `50`）。超时后照常返回并记 warn；写入在后台继续；在途写入满了直接丢弃新记录并计数。 |
 | `PROXY_ERROR_DIAGNOSTICS_SHARED` / `PROXY_INSTANCE_ID` | 多 Proxy Pod 使用 RWX 诊断卷时启用；每个 Pod 使用独立实例目录，管理接口聚合读取。 |
 | `GITHUB_OAUTH_CLIENT_ID` / `GITHUB_OAUTH_SCOPE` | Login 使用的 OpenCode OAuth client 和 Device Flow scope。 |
 | `OPENCODE_VERSION` / `OPENCODE_USER_AGENT` | Login 与 Proxy 请求使用的 OpenCode User-Agent；显式 User-Agent 优先。 |
@@ -488,7 +490,7 @@ npm run start:console
 - Copilot 内部 API 可能被 GitHub 产品组调整，生产使用可能受到兼容性影响。
 - 本项目是开源自维护方案，不提供托管 SLA；部署、密钥、账号、合规、日志和安全策略需要使用方自行负责。
 - 账号和 token 涉及敏感权限，不能提交 `.env`、SQLite 数据库、日志、Playwright trace、Copilot OAuth token 或 SSO 密码。
-- 错误诊断默认不脱敏，会保存原始入站请求、实际 Copilot 请求、Authorization/API Key、用户 prompt、工具内容和上游响应；必须像 token 数据库一样限制 `proxy-data` 和 Console 管理员访问。
+- 错误诊断默认不脱敏，会保存原始入站请求、实际 Copilot 请求、用户 prompt、工具内容和上游响应；必须像 token 数据库一样限制 `proxy-data` 和 Console 管理员访问。Authorization、API Key、Cookie 等凭据 header 总是只保存掩码（`Bearer <masked sha256:xxxxxxxx>`）；升级前写入的旧记录在磁盘上仍是明文，查看和下载时会掩码，直到轮转淘汰或被删除。
 - EMU、SAML、SCIM、Copilot seat 配置依赖 GitHub Enterprise 管理权限；没有这些前提无法完整跑通批量账号和自动登录流程。
 
 

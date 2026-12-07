@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import type { ProxyErrorDiagnosticRecordDto } from '@ghcp/shared';
-import { ErrorDiagnosticsStore } from './errorDiagnosticsStore.js';
+import { ErrorDiagnosticsQueueFullError, ErrorDiagnosticsStore } from './errorDiagnosticsStore.js';
 import { formatDiagnosticRecord, parseDiagnosticLog } from './humanDiagnosticFormat.js';
 
 test('rotates by size, retains configured files, lists newest first, looks up, and clears', async () => {
@@ -37,6 +37,40 @@ test('rotates by size, retains configured files, lists newest first, looks up, a
 
     await store.clear();
     assert.equal((await store.list()).total, 0);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('rejects appends beyond maxPendingWrites without queueing them and counts the drops', async () => {
+  const directory = testDirectory();
+  const store = new ErrorDiagnosticsStore({
+    enabled: true,
+    directory,
+    redacted: false,
+    maxFileBytes: 10 * 1024 * 1024,
+    maxFiles: 2,
+    maxPendingWrites: 2,
+  });
+  const records = Array.from({ length: 5 }, (_, index) => record(
+    `20000000-0000-4000-8000-${String(index).padStart(12, '0')}`,
+    new Date(Date.UTC(2026, 6, 31, 9, 2, index)).toISOString(),
+  ));
+
+  try {
+    // Issued in the same tick, before any write can finish: only two fit in the queue.
+    const results = await Promise.allSettled(records.map((value) => store.append(value)));
+    assert.deepEqual(results.map((result) => result.status), ['fulfilled', 'fulfilled', 'rejected', 'rejected', 'rejected']);
+    for (const result of results.slice(2)) {
+      assert.ok(result.status === 'rejected' && result.reason instanceof ErrorDiagnosticsQueueFullError);
+    }
+    assert.deepEqual(store.writeStats(), { pending: 0, dropped: 3 });
+    assert.deepEqual(new Set((await store.list()).items.map((item) => item.id)), new Set([records[0]!.id, records[1]!.id]));
+
+    // Settled writes free their slots.
+    await store.append(records[2]!);
+    assert.equal((await store.list()).total, 3);
+    assert.deepEqual(store.writeStats(), { pending: 0, dropped: 3 });
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -342,6 +376,186 @@ test('shared mode reads legacy root files and validates instance IDs', async () 
       shared: true,
       instanceId: '////',
     }), /Invalid shared diagnostics instance id/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('lists from the index sidecar without reading record bodies and reads one block on lookup', async () => {
+  const directory = testDirectory();
+  const store = new ErrorDiagnosticsStore({
+    enabled: true,
+    directory,
+    redacted: false,
+    maxFileBytes: 10 * 1024 * 1024,
+    maxFiles: 2,
+  });
+  const first = record('40000000-0000-4000-8000-000000000001', '2026-07-31T09:20:01.000Z', 'a'.repeat(50_000));
+  const second = record('40000000-0000-4000-8000-000000000002', '2026-07-31T09:20:02.000Z', 'b'.repeat(50_000));
+
+  try {
+    await store.append(first);
+    await store.append(second);
+    const logPath = join(directory, 'diagnostics.log');
+    const indexLines = (await readFile(`${logPath}.idx`, 'utf8')).trim().split('\n');
+    assert.equal(indexLines.length, 2);
+    const firstIndex = JSON.parse(indexLines[0]!) as { offset: number; length: number; summary: { id: string } };
+    assert.equal(firstIndex.summary.id, first.id);
+    assert.equal(firstIndex.offset, 0);
+    assert.equal(firstIndex.length, Buffer.byteLength(formatDiagnosticRecord(first)));
+
+    // Overwrite the body bytes of both records in place: listing must still work from the index alone.
+    const log = await readFile(logPath);
+    const corrupted = Buffer.from(log.toString('latin1').replaceAll(/a{1000}|b{1000}/g, (match) => 'z'.repeat(match.length)), 'latin1');
+    assert.equal(corrupted.byteLength, log.byteLength);
+    await writeFile(logPath, corrupted);
+    const listed = await store.list();
+    assert.deepEqual(listed.items.map((item) => item.id), [second.id, first.id]);
+    assert.equal(listed.items[0]!.inboundRequestBodyBytes, 50_000);
+
+    const fetched = await store.get(first.id);
+    assert.ok(fetched?.content.startsWith(`===== GHCP PROXY ERROR DIAGNOSTIC BEGIN ${first.id} =====\n`));
+    assert.ok(fetched?.content.trimEnd().endsWith(`===== GHCP PROXY ERROR DIAGNOSTIC END ${first.id} =====`));
+    assert.ok(!fetched?.content.includes(second.id));
+
+    const third = record('40000000-0000-4000-8000-000000000003', '2026-07-31T09:20:03.000Z');
+    await store.append(third);
+    assert.deepEqual((await store.list()).items.map((item) => item.id), [third.id, second.id, first.id]);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('reads legacy unindexed logs, freezes a legacy active log on append, and masks legacy credentials', async () => {
+  const directory = testDirectory();
+  const legacyOld = record('41000000-0000-4000-8000-000000000001', '2026-07-31T09:21:01.000Z');
+  const legacyActive = record('41000000-0000-4000-8000-000000000002', '2026-07-31T09:21:02.000Z');
+  legacyActive.inboundRequest.headers = [
+    { name: 'Content-Type', value: 'application/json' },
+    { name: 'authorization', value: 'Bearer legacy-proxy-key' },
+  ];
+  legacyActive.upstreamRequest.headers = [{ name: 'Authorization', value: 'Bearer gho_legacyOauthToken' }];
+  const store = new ErrorDiagnosticsStore({
+    enabled: true,
+    directory,
+    redacted: false,
+    maxFileBytes: 10 * 1024 * 1024,
+    maxFiles: 3,
+  });
+
+  try {
+    await mkdir(directory, { recursive: true });
+    await writeFile(join(directory, 'diagnostics.1.log'), formatDiagnosticRecord(legacyOld), 'utf8');
+    await writeFile(join(directory, 'diagnostics.log'), formatDiagnosticRecord(legacyActive), 'utf8');
+    assert.deepEqual((await store.list()).items.map((item) => item.id), [legacyActive.id, legacyOld.id]);
+
+    const legacy = await store.get(legacyActive.id);
+    assert.ok(legacy);
+    assert.ok(!legacy.content.includes('legacy-proxy-key'));
+    assert.ok(!legacy.content.includes('gho_legacyOauthToken'));
+    assert.match(legacy.content, /^authorization: Bearer <masked sha256:[0-9a-f]{8}>$/m);
+    assert.match(legacy.content, /^ {2}-H 'Authorization: Bearer <masked sha256:[0-9a-f]{8}>'/m);
+
+    const fresh = record('41000000-0000-4000-8000-000000000003', '2026-07-31T09:21:03.000Z');
+    await store.append(fresh);
+    assert.equal(await readFile(join(directory, 'diagnostics.log'), 'utf8'), formatDiagnosticRecord(fresh));
+    assert.equal(
+      await readFile(join(directory, 'diagnostics.1.log'), 'utf8'),
+      formatDiagnosticRecord(legacyActive),
+      'the legacy active log is rotated intact instead of being re-indexed on the write path',
+    );
+    assert.deepEqual((await store.list()).items.map((item) => item.id), [fresh.id, legacyActive.id, legacyOld.id]);
+    assert.equal((await store.get(legacyOld.id))?.id, legacyOld.id);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('lists records whose index line was never written and ignores a stale index', async () => {
+  const directory = testDirectory();
+  const store = new ErrorDiagnosticsStore({
+    enabled: true,
+    directory,
+    redacted: false,
+    maxFileBytes: 10 * 1024 * 1024,
+    maxFiles: 2,
+  });
+  const indexed = record('42000000-0000-4000-8000-000000000001', '2026-07-31T09:22:01.000Z');
+  const unindexed = record('42000000-0000-4000-8000-000000000002', '2026-07-31T09:22:02.000Z');
+
+  try {
+    await store.append(indexed);
+    // Simulate a crash between the log append and the index append.
+    await appendFile(join(directory, 'diagnostics.log'), formatDiagnosticRecord(unindexed), 'utf8');
+    assert.deepEqual((await store.list()).items.map((item) => item.id), [unindexed.id, indexed.id]);
+    assert.equal((await store.get(unindexed.id))?.id, unindexed.id);
+
+    // A stale index whose log disappeared must not resurrect records.
+    await rm(join(directory, 'diagnostics.log'));
+    assert.equal((await store.list()).total, 0);
+    const next = record('42000000-0000-4000-8000-000000000003', '2026-07-31T09:22:03.000Z');
+    await store.append(next);
+    assert.deepEqual((await store.list()).items.map((item) => item.id), [next.id]);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('shared mode skips files last modified well before a clear without reading them', async () => {
+  const directory = testDirectory();
+  const options = {
+    enabled: true,
+    directory,
+    redacted: false,
+    maxFileBytes: 1024 * 1024,
+    maxFiles: 3,
+    shared: true,
+  } as const;
+  const alpha = new ErrorDiagnosticsStore({ ...options, instanceId: 'alpha' });
+  // Timestamp after the clear: it would stay visible if the stale file were still read.
+  const staleFileRecord = record('44000000-0000-4000-8000-000000000001', '2099-01-01T00:00:00.000Z');
+  try {
+    const oldPodDirectory = join(directory, 'instances', 'old-pod');
+    await mkdir(oldPodDirectory, { recursive: true });
+    const stalePath = join(oldPodDirectory, 'diagnostics.log');
+    await writeFile(stalePath, formatDiagnosticRecord(staleFileRecord), 'utf8');
+    assert.equal((await alpha.list()).total, 1);
+
+    const anHourAgo = new Date(Date.now() - 60 * 60 * 1000);
+    await utimes(stalePath, anHourAgo, anHourAgo);
+    await alpha.clear();
+    assert.equal((await alpha.list()).total, 0);
+    assert.equal(await alpha.get(staleFileRecord.id), undefined);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('append is not queued behind slow reads', async () => {
+  const directory = testDirectory();
+  const store = new ErrorDiagnosticsStore({
+    enabled: true,
+    directory,
+    redacted: false,
+    maxFileBytes: 10 * 1024 * 1024,
+    maxFiles: 2,
+  });
+  try {
+    // A large unindexed legacy log forces the first list to read and scan ~60 MB.
+    await mkdir(directory, { recursive: true });
+    const legacy = record('43000000-0000-4000-8000-000000000000', '2026-07-31T09:23:00.000Z', 'x'.repeat(12 * 1024 * 1024));
+    await writeFile(join(directory, 'diagnostics.1.log'), formatDiagnosticRecord(legacy), 'utf8');
+    await store.append(record('43000000-0000-4000-8000-000000000001', '2026-07-31T09:23:01.000Z'));
+
+    let listDone = false;
+    const slowList = store.list(1, 100).then((result) => {
+      listDone = true;
+      return result;
+    });
+    await store.append(record('43000000-0000-4000-8000-000000000002', '2026-07-31T09:23:02.000Z'));
+    assert.equal(listDone, false, 'append completed while the slow list was still reading');
+    assert.ok((await slowList).total >= 2);
+    assert.equal((await store.list()).total, 3);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

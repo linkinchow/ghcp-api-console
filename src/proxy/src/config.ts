@@ -29,11 +29,16 @@ export interface ProxyConfig {
   errorDiagnosticsRedact: boolean;
   errorDiagnosticsMaxFileBytes: number;
   errorDiagnosticsMaxFiles: number;
+  errorDiagnosticsMaxBodyBytes: number;
   errorDiagnosticsShared: boolean;
   errorDiagnosticsInstanceId: string;
   imageUploadMode: 'always' | 'auto' | 'off';
   /** Inbound JSON body limit, also the cap for raw request bytes kept for diagnostics. */
   maxRequestBodyBytes: number;
+  /** How long a failing request waits for its diagnostic write; 0 waits indefinitely. */
+  errorDiagnosticsWriteTimeoutMs: number;
+  /** Diagnostic appends allowed in flight per process; further records are dropped and counted. */
+  errorDiagnosticsMaxPendingWrites: number;
   opencodeUserAgent: string;
   githubApiVersion: string;
 }
@@ -63,12 +68,15 @@ export const config: ProxyConfig = {
   errorDiagnosticsRedact: readBoolean(process.env.PROXY_ERROR_DIAGNOSTICS_REDACT, false),
   errorDiagnosticsMaxFileBytes: readPositiveInteger(process.env.PROXY_ERROR_DIAGNOSTICS_MAX_FILE_MB, 50) * 1024 * 1024,
   errorDiagnosticsMaxFiles: readPositiveInteger(process.env.PROXY_ERROR_DIAGNOSTICS_MAX_FILES, 5),
+  errorDiagnosticsMaxBodyBytes: readNonNegativeInteger(process.env.PROXY_ERROR_DIAGNOSTICS_MAX_BODY_KB, 512) * 1024,
   errorDiagnosticsShared: readBoolean(process.env.PROXY_ERROR_DIAGNOSTICS_SHARED, false),
   errorDiagnosticsInstanceId: readOptionalString(process.env.PROXY_INSTANCE_ID)
     ?? readOptionalString(process.env.HOSTNAME)
     ?? 'proxy',
   imageUploadMode: readImageUploadMode(process.env.PROXY_IMAGE_UPLOAD_MODE),
   maxRequestBodyBytes: readPositiveInteger(process.env.PROXY_MAX_REQUEST_BODY_MB, 64) * 1024 * 1024,
+  errorDiagnosticsWriteTimeoutMs: readNonNegativeInteger(process.env.PROXY_ERROR_DIAGNOSTICS_WRITE_TIMEOUT_MS, 3000),
+  errorDiagnosticsMaxPendingWrites: readPositiveInteger(process.env.PROXY_ERROR_DIAGNOSTICS_MAX_PENDING_WRITES, 50),
   opencodeUserAgent: readOptionalString(process.env.OPENCODE_USER_AGENT)
     ?? `opencode/${readOptionalString(process.env.OPENCODE_VERSION) ?? '1.0.0'}`,
   githubApiVersion: readOptionalString(process.env.GITHUB_API_VERSION) ?? '2026-06-01',
@@ -96,6 +104,12 @@ function readPositiveInteger(value: string | undefined, defaultValue: number): n
 function readMigrationLockWait(value: string | undefined): number {
   const seconds = value?.trim() ? Number(value) : MYSQL_MIGRATION_LOCK_WAIT.defaultSeconds;
   return assertMysqlMigrationLockWait(seconds);
+}
+
+function readNonNegativeInteger(value: string | undefined, defaultValue: number): number {
+  const parsed = Number(value ?? defaultValue);
+  if (!Number.isInteger(parsed) || parsed < 0) throw new Error(`Invalid non-negative integer "${value}".`);
+  return parsed;
 }
 
 export function readBoolean(value: string | undefined, defaultValue: boolean): boolean {

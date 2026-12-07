@@ -593,7 +593,7 @@ az aks update --resource-group <rg> --name <集群> --enable-secret-rotation --s
 - 属主：共享为 `NoRootSquash`，驱动挂载后以 root 把挂载点改为 Pod 的 fsGroup（Proxy 为 1000）和 `mountPermissions: "0770"`（实测 `root:1000 2770`）。Proxy 以 `1000:1000` 运行，新建的目录和文件属于 `1000:1000`。只有 Proxy Pod 挂载这个共享。
 - 使用驱动默认的 `hard` 挂载，不用 `soft`。实测（见下面“共享不可达时”）`soft` 在 TLS 隧道下不生效；不加密时也要约 300 秒才放弃，还需要关闭传输加密。
 - `actimeo=1`：别的副本新写的诊断与 Clear 最多约 1 秒后可见。
-- Proxy 只用到追加写、`stat`、读、按序号重命名轮换，以及“写临时文件再 rename 覆盖”的截止时间文件，不用文件锁和硬链接。共享模式下每个 Pod 只改自己的子目录，跨 Pod 的写入只有截止时间文件。
+- Proxy 只用到追加写（日志和旁边的 `.idx` 索引）、`stat`、按偏移读、按序号重命名轮换，以及“写临时文件再 rename 覆盖”的截止时间文件，不用文件锁和硬链接。共享模式下每个 Pod 只改自己的子目录，跨 Pod 的写入只有截止时间文件。
 
 **网络**：
 
@@ -614,16 +614,48 @@ az aks update --resource-group <rg> --name <集群> --enable-secret-rotation --s
 - 共享不可达期间，成功的请求（不写诊断）正常返回（实测 107 ms）。
 - Proxy 保持 Ready、不重启。
 
-原因：Proxy 在请求路径上等待诊断写入完成（`recordHttpFailure` 先写后返回）。挂载参数解决不了，根本解法在 Proxy 代码，例如给写入设上限、超时后不阻塞响应。共享出问题时可以：
+上表是旧版本的结果。原因：Proxy 在请求路径上等待诊断写入完成（`recordHttpFailure` 先写后返回）。挂载参数解决不了，所以改在 Proxy 代码里：
+
+- 失败请求最多等 `PROXY_ERROR_DIAGNOSTICS_WRITE_TIMEOUT_MS`（默认 3000 ms）。超时后照常返回上游的错误响应，diagnosticId 照常写进请求统计和错误摘要；Proxy 记一条 `diagnostic-persistence-timeout` warn，说明这条诊断可能稍后写入，也可能丢失。写入在后台继续，共享恢复后完成时记 `diagnostic-persisted-late`。
+- 已有写入超时且仍未完成时，后面的失败请求不再等待，直接返回（它们的写入本来也排在卡住的那条后面）。所以共享不可达期间，只有第一个失败请求多等约 3 秒。
+- 每个 Pod 在途（排队或正在写）的诊断写入最多 `PROXY_ERROR_DIAGNOSTICS_MAX_PENDING_WRITES`（默认 50）条。超出的直接丢弃，记 `diagnostic-dropped` warn，日志字段 `droppedWrites` 是累计丢弃数。内存占用因此有上限：每条记录的 body 已按 `MAX_BODY_KB` 截断，50 条约 75 MB 以内（默认 512 KiB，每条最多 3 个 body；Proxy 内存上限 1 Gi）；内存紧张时可以调小。
+- 两个值都可以通过 `GHCP_PROXY_CONFIG_OVERRIDES` 设置，例如 `{"PROXY_ERROR_DIAGNOSTICS_WRITE_TIMEOUT_MS":"2000"}`。`0` 恢复旧行为（一直等）。
+- 单元测试用永远不完成的写入模拟共享挂住，验证了上面三点；尚未在 Azure 上重新做故障注入。
+
+监控上，`diagnostic-persistence-timeout` 或 `diagnostic-dropped` 出现就说明诊断目录不可用。共享出问题时仍可以：
 - 关闭开关（见下），Proxy 滚动回 emptyDir；
 - 或者先把 `GHCP_PROXY_ERROR_DIAGNOSTICS` 设为 `false` 停止收集。
 
 建议对存储账户与私有终结点做可用性监控。
 
+**读写开销、保留时长与凭据**：
+
+旧版本的问题（生产实测，2026-12-02，2 个副本，`MAX_FILE_MB=50`、`MAX_FILES=20`、不脱敏）：Console 每次打开列表或详情，Proxy 都把所有 `instances/*/diagnostics*.log` 整个读一遍，1.6 GB 时每次列表约 12.7 秒；读写共用一个串行队列，浏览诊断期间新的失败请求要等读完才能写入并返回。5–12 MB 的失败请求（入站和上游各存一份、curl 里再各一份）几个小时就写满每个 Pod 的预算，只能保留约 5 小时。凭据 header 原样保存。
+
+现在的做法：
+
+- 每个日志文件旁有一个 `.idx`（每条记录一行：字节偏移、长度、列表摘要，约 350 字节），与日志一起轮转、一起清除。列表只读 `.idx`，并在进程内按文件身份缓存，之后只读新增的行；详情按偏移只读一条记录。读取不进入写入队列。
+- 每个 body 最多保存 `PROXY_ERROR_DIAGNOSTICS_MAX_BODY_KB`（默认 512 KiB），保留开头和结尾各一半，中间是截断标记，`[BODY …]` 行同时给出实际大小（`observedBytes`）和保存的大小（`storedBytes`）。截断的请求 body 不再写进 curl。按默认值，一条 5–12 MB 请求的记录从约 20–50 MB 降到约 1 MB，相同预算能保留的记录数多几十倍。可通过 `GHCP_PROXY_CONFIG_OVERRIDES` 设置，例如 `{"PROXY_ERROR_DIAGNOSTICS_MAX_BODY_KB":"1024"}`。
+- `Authorization`、`Proxy-Authorization`、`Cookie`、`Set-Cookie`、`X-Api-Key`、`api-key`、`X-Internal-Token` 不论 `PROXY_ERROR_DIAGNOSTICS_REDACT` 取值都只保存为 `Bearer <masked sha256:xxxxxxxx>`，curl 里也一样；body 在不脱敏时仍是原文。
+- 合成数据实测（本地 SSD，文件已在系统缓存；未在 Azure Files 上复测）：
+
+  | 数据（2 个实例目录 × 20 个文件） | 旧版本列表 | 新版本列表 | 新版本打开一条详情 |
+  | --- | --- | --- | --- |
+  | 新格式 1.40 GB，1,400 条（索引共 0.46 MB） | 2.7–4.8 秒 | 首次 50–60 ms，之后约 30 ms | 33–50 ms（旧版本 1.8–2.5 秒） |
+  | 旧格式 1.39 GB，46 条（无索引） | 2.6–4.6 秒 | 每个进程首次 0.33–0.36 秒（扫描一次），之后 20–30 ms | 45–57 ms |
+
+  在 NFS 上，新版本列表读取的数据量从整个诊断目录降到索引文件（上例 0.46 MB），耗时主要是每个文件几次元数据往返。
+
+**从旧版本升级**：
+
+- 旧格式的文件不需要迁移，仍能列出和查看。每个 Proxy 进程第一次列表时按标记扫描一次没有索引的旧文件（相当于旧版本一次列表的开销），之后用缓存。
+- 每个 Pod 升级后第一次写入时，如果 `diagnostics.log` 是旧格式，先把它轮转成 `diagnostics.1.log`，写入路径不扫描旧文件；最旧的一个文件因此提前一次被淘汰。
+- 旧记录里的明文凭据在查看和下载时会显示为掩码，但文件仍留在共享上。滚动升级后 Pod 名都变了，旧记录全部在旧 Pod 的目录里（旧 Pod 不再写，也不会轮转），所以要么用下面“运行影响与限制”里的命令删除不属于当前 Pod 的目录，要么在 Console 执行 Clear：修改时间早于截止时间 5 分钟以上的文件之后不再读取，但不会被删除。
+
 **运行影响与限制**：
 
 - **Proxy Pod 的启动依赖这个共享**：kubelet 挂不上卷（存储账户、私有终结点或 DNS 故障）时，新 Pod 不会启动。已运行的 Pod 不受影响，写诊断失败只记录日志，不影响请求。滚动更新、节点故障后的重建会受影响。这是为“看到全部副本的诊断”付出的代价；共享不可用又必须扩容 / 重建 Proxy 时，临时关闭开关（见下）。
-- 每个 Pod 最多写 `PROXY_ERROR_DIAGNOSTICS_MAX_FILES × PROXY_ERROR_DIAGNOSTICS_MAX_FILE_MB`（默认 5 × 50 MiB）。Pod 名随每次滚动更新变化，**旧 Pod 的子目录留在共享里**：
+- 每个 Pod 最多写 `PROXY_ERROR_DIAGNOSTICS_MAX_FILES × PROXY_ERROR_DIAGNOSTICS_MAX_FILE_MB`（默认 5 × 50 MiB；`.idx` 另外每条记录约 350 字节）。Pod 名随每次滚动更新变化，**旧 Pod 的子目录留在共享里**：
   - Clear 只删除处理请求的 Pod 自己的文件，其余的按截止时间隐藏，不删除；
   - 渲染脚本在容量小于“2 × 副本数 × 单 Pod 上限”时警告；
   - 需要真正删除旧数据（例如诊断含敏感内容）时，在任一 Proxy Pod 中删除不属于当前 Pod 的目录（已在测试环境验证）：

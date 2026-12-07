@@ -445,4 +445,4 @@ src/console/
 - 调试转发：设置 `LOG_LEVEL=debug` 或 `info`，查看 `[console:api-proxy]` 日志中的 target、method、suffix、status、durationMs。
 - 调试 Copilot 请求：在 proxy 日志中找到 `diagnosticId`，到 **Error Diagnostics** 查看逐行 headers、格式化 body 和 curl；大记录优先下载完整 `.log`，页面只做有限预览。
 - 调试前端：浏览器 Network 中应只看到 `/api/console/**`；如果直接访问 proxy/sso/login，说明调用边界被破坏。
-- 敏感信息：`SESSION_SECRET`、`INTERNAL_API_TOKEN`、SSO 密码、Copilot OAuth token 不要提交。Error Diagnostics 默认不脱敏，Console 管理员可以看到和下载 API Key、上游 Authorization、prompt、工具内容及响应，必须严格控制管理员账号。
+- 敏感信息：`SESSION_SECRET`、`INTERNAL_API_TOKEN`、SSO 密码、Copilot OAuth token 不要提交。Error Diagnostics 默认不脱敏，Console 管理员可以看到和下载 prompt、工具内容及响应，必须严格控制管理员账号；API Key、上游 Authorization、Cookie 等凭据 header 总是显示为掩码。
