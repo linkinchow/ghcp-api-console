@@ -232,6 +232,7 @@ cp .env.example .env
 | `LOGIN_SSO_URL` | `default` 企业的 SSO 登录 URL（Login 的 `SSO_URL`）；其他企业默认 `<该 URL 的 origin>/enterprises/<id>/login`。多企业版中任务请求不能再覆盖登录地址或 selector。Provider 由任务的 `ssoType` 或企业 registry 的 `login.ssoProvider` 决定，不通过环境变量配置。 |
 | `PROXY_IMAGE_UPLOAD_MODE` | Proxy 把内联 base64 图片上传为 Copilot 附件 URL 的策略：默认 `always`，可选 `auto`（上游 body 超过端点上限时才上传）或 `off`；详见 [Proxy 图片上传](./src/proxy/README.md#图片上传)。 |
 | `PROXY_MAX_REQUEST_BODY_MB` | Proxy 入站 JSON body 上限（MiB），默认 `64`；客户端仍以内联 base64 发图，该值决定单个请求能携带多少、多大的图片。 |
+| `PROXY_SAFEGUARDS_MODE` / `PROXY_SAFEGUARDS_CLASSIFIER_MODEL` / `PROXY_SAFEGUARDS_TIMEOUT_SECONDS` | Claude Code auto mode 的 `safeguards` 适配：默认 `classifier`（Proxy 用低成本 Copilot 模型评估工具调用并回填 `safeguard_results`；分类调用使用服务该请求的同一账号，用户池模式下即同一租用成员及其企业），可选 `strip` / `off`；模型默认自动选型，超时默认 `25` 秒。详见 [Proxy README](./src/proxy/README.md#claude-code-优化模式)。 |
 | `AUTH_HEADLESS` | Login Playwright 是否无头运行，默认 `true`。 |
 | `LOG_LEVEL` | 所有服务的结构化日志等级：`debug`、`info`、`warn`、`error`。 |
 | `PROXY_PORT` / `SSO_PORT` / `LOGIN_PORT` / `CONSOLE_PORT` | Compose 暴露到宿主机的端口，不会改变容器内服务端口。 |

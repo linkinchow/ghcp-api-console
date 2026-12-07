@@ -178,7 +178,7 @@ done
 | --- | --- |
 | `GHCP_SSO_PUBLIC_BASE_URL` | 覆盖 SSO 对外地址（默认：公网模式 `https://<主机名>`，否则 `http://<SSO 内部负载均衡 IP>:7001`） |
 | `GHCP_GITHUB_API_BASE_URL` | 经出口网关访问 GitHub API 时填写（Proxy 与 SSO 用同一个值） |
-| `GHCP_PROXY_CONFIG_OVERRIDES` | JSON 对象，覆盖 `ghcp-proxy-config` 中的非机密键，例如 `{"POOL_INFERENCE_TIMEOUT_SECONDS":"600"}`；机密键被拒绝 |
+| `GHCP_PROXY_CONFIG_OVERRIDES` | JSON 对象，覆盖 `ghcp-proxy-config` 中的非机密键，例如 `{"POOL_INFERENCE_TIMEOUT_SECONDS":"600"}`；机密键被拒绝。Claude Code auto mode 分类器的 `PROXY_SAFEGUARDS_MODE` / `PROXY_SAFEGUARDS_CLASSIFIER_MODEL` / `PROXY_SAFEGUARDS_TIMEOUT_SECONDS` 不写时用代码默认（`classifier`、自动选型、`25` 秒），需要改时写在这里 |
 | `GHCP_ENABLE_NETWORK_POLICY` | 默认在集群有策略引擎时启用 `components/network-policy` 与 Azure 补充策略 |
 | `GHCP_LITELLM_NAMESPACE` / `GHCP_LITELLM_POD_LABEL` | NetworkPolicy 中放行访问 Proxy 的 LiteLLM（同集群时）；标签默认 `app=litellm`（LiteLLM AKS 模板） |
 | `GHCP_PROXY_ILB` / `GHCP_PROXY_ILB_ALLOWED_CIDRS` | 启用 Proxy 内部负载均衡（LiteLLM 在另一个集群）；来源只能是 LiteLLM 节点子网 |

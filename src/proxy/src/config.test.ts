@@ -58,6 +58,29 @@ test('image upload mode and the inbound body limit default to always and 64 MiB'
   assert.match(invalid.stderr, /Invalid PROXY_IMAGE_UPLOAD_MODE "sometimes"\. Expected "always", "auto", or "off"\./);
 });
 
+test('safeguards settings default to classifier mode, an auto-selected model and 25 s, and are validated', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'proxy-config-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const expression = 'JSON.stringify({ mode: config.safeguardsMode, model: config.safeguardsClassifierModel ?? null, '
+    + 'timeout: config.safeguardsTimeoutSeconds })';
+  assert.deepEqual(JSON.parse(readConfigInChild(directory, {}, expression).stdout),
+    { mode: 'classifier', model: null, timeout: 25 });
+  assert.deepEqual(JSON.parse(readConfigInChild(directory, {
+    PROXY_SAFEGUARDS_MODE: ' STRIP ', PROXY_SAFEGUARDS_CLASSIFIER_MODEL: ' claude-haiku-4.5 ', PROXY_SAFEGUARDS_TIMEOUT_SECONDS: '15',
+  }, expression).stdout), { mode: 'strip', model: 'claude-haiku-4.5', timeout: 15 });
+  assert.deepEqual(JSON.parse(readConfigInChild(directory, {
+    PROXY_SAFEGUARDS_CLASSIFIER_MODEL: '', PROXY_SAFEGUARDS_TIMEOUT_SECONDS: '',
+  }, expression).stdout), { mode: 'classifier', model: null, timeout: 25 });
+  const invalidMode = readConfigInChild(directory, { PROXY_SAFEGUARDS_MODE: 'bypass' }, expression, false);
+  assert.notEqual(invalidMode.status, 0);
+  assert.match(invalidMode.stderr, /Invalid PROXY_SAFEGUARDS_MODE "bypass"\. Expected "classifier", "strip", or "off"\./);
+  for (const timeout of ['0', '601', '2.5', 'soon']) {
+    const invalidTimeout = readConfigInChild(directory, { PROXY_SAFEGUARDS_TIMEOUT_SECONDS: timeout }, expression, false);
+    assert.notEqual(invalidTimeout.status, 0, timeout);
+    assert.match(invalidTimeout.stderr, /Invalid PROXY_SAFEGUARDS_TIMEOUT_SECONDS/, timeout);
+  }
+});
+
 function readConfigInChild(directory: string, env: Record<string, string>, expression: string, expectSuccess = true): SpawnSyncReturns<string> {
   const configUrl = new URL('./config.js', import.meta.url).href;
   const result = spawnSync(process.execPath, [
