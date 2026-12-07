@@ -463,7 +463,8 @@ test('renderer: public GHE.com environment with Proxy ILB, DBA schema and approv
     GHCP_PUBLIC_SSO_HOST: 'sso.example.com', GHCP_PUBLIC_CONSOLE_HOST: 'console.example.com', APPGW_PRIVATE_IP: '10.40.5.10',
     GHCP_PROXY_ILB: 'true', GHCP_PROXY_ILB_ALLOWED_CIDRS: '10.30.0.0/23', GHCP_MYSQL_MODE: 'dba-schema',
     GHCP_LITELLM_NAMESPACE: 'litellm', GHCP_INTERNAL_ALLOWED_CIDRS: '192.0.2.0/24', GHCP_CONFIG_APPROVED: 'true',
-    GHCP_PROXY_CONFIG_OVERRIDES: JSON.stringify({ POOL_INFERENCE_TIMEOUT_SECONDS: '600' }),
+    GHCP_PROXY_CONFIG_OVERRIDES: JSON.stringify({ POOL_INFERENCE_TIMEOUT_SECONDS: '600',
+      POOL_WARMUP_MODEL_PREVIOUS: 'example-previous-model' }),
   }));
   try {
     assert.deepEqual(result.errors, []);
@@ -480,6 +481,7 @@ test('renderer: public GHE.com environment with Proxy ILB, DBA schema and approv
     const proxyConfig = named(objects, 'ConfigMap', 'ghcp-proxy-config').data;
     assert.equal(proxyConfig.MYSQL_AUTO_MIGRATE, 'false');
     assert.equal(proxyConfig.POOL_INFERENCE_TIMEOUT_SECONDS, '600');
+    assert.equal(proxyConfig.POOL_WARMUP_MODEL_PREVIOUS, 'example-previous-model', 'a warmup model change passes through');
     assert.deepEqual(named(objects, 'Deployment', 'ghcp-login').spec.template.spec.hostAliases,
       [{ ip: '10.40.5.10', hostnames: ['sso.example.com'] }], 'Login reaches the public SSO host through the App GW private front end');
     assert.equal(named(objects, 'NetworkPolicy', 'ghcp-azure-login-appgw').spec.egress[0].to[0].ipBlock.cidr, '10.40.5.10/32');

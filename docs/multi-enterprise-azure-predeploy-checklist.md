@@ -88,7 +88,7 @@ GitHub 侧的操作步骤（含截图）见 [配置手册](../guidance/guidance.
 | 企业 shortcode（定后不能改） | 条件必填（github.com 企业） | EMU 用户名的后缀（`<handle>_<shortcode>`）。github.com 企业漏填时，代码会用内置值 `octo` 且不报错，开出的账号名都会错 | `GHCP_ENTERPRISE_SHORTCODE`；registry `github.shortcode` | |
 | 子域（定后不能改） | 条件必填（GHE.com 企业） | `<子域>.ghe.com` | `GHCP_GHE_SUBDOMAIN`；registry `github.baseUrl` | |
 | 池账号邮箱域名（定后不能改） | **必填** | 池账号的 SCIM 邮箱域名，例如 `pool.<客户域名>`。各企业之间不能重复 | `GHCP_POOL_ACCOUNT_EMAIL_DOMAIN`；registry `pool.accountDomain` | |
-| 预热模型（定后不能改） | **必填**（整个部署一个值） | 开户时验证凭据用的模型，必须在企业的模型策略允许范围内。写入配置指纹 | `GHCP_POOL_WARMUP_MODEL` | |
+| 预热模型 | **必填**（整个部署一个值，可以是按顺序尝试的逗号分隔列表） | 开户时验证凭据用的模型，必须在每个企业的模型策略允许范围内。不进入配置指纹，部署后可以随滚动更新更换（例如模型下线前）；从旧镜像升级并同时换模型时，把旧值写进 `GHCP_PROXY_CONFIG_OVERRIDES` 的 `POOL_WARMUP_MODEL_PREVIOUS`（[配置参考第 2.3 节](user-pool-configuration-reference.md)） | `GHCP_POOL_WARMUP_MODEL` | |
 | SCIM token | **必填** | setup user 的 PAT（`scim:enterprise`）。部署时由客户写入 Key Vault | 新部署指南第 2.3 节 | |
 | Copilot 席位 PAT | **必填** | 能管理企业 Copilot 席位、读取 billing usage（例如 `manage_billing:copilot`）。部署时写入 Key Vault | 同上 | |
 | SAML 签名证书与私钥 | **必填**（客户提供，或由我方生成后交给客户） | **每个企业要用各自独立的证书** | 同上；部署指南第 8.6 节 | |
@@ -129,4 +129,4 @@ GitHub 侧的操作步骤（含截图）见 [配置手册](../guidance/guidance.
 - [ ] 需要对外时：域名、证书、白名单、DNS 负责人已确定（第 4 节）。
 - [ ] 每个 GitHub 企业：托管方式、slug、shortcode 或子域、邮箱域名、SCIM token、席位 PAT、SAML 证书、Owner 配合时间、席位预算、模型策略、IP 白名单已确认（第 5 节）。
 - [ ] 调用方数量、cap、Proxy 副本数、MySQL 规格已确定（第 6 节）。
-- [ ] 标“定后不能改”的值都已确认：每个企业的 ID、托管方式、slug、shortcode 或子域、池账号邮箱域名；预热模型；Pod 与 Service 网段。
+- [ ] 标“定后不能改”的值都已确认：每个企业的 ID、托管方式、slug、shortcode 或子域、池账号邮箱域名；Pod 与 Service 网段。预热模型部署后可以更换，但首次部署前也要确认它在模型策略允许范围内。

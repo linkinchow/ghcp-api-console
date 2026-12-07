@@ -114,7 +114,7 @@ done
 | `GHCP_ENTERPRISE_SHORTCODE` | — | github.com 必填（留空时代码会用内置值 `octo` 且不报错） |
 | `GHCP_GHE_SUBDOMAIN` | — | GHE.com 必填：`<子域>.ghe.com` 中的子域 |
 | `GHCP_POOL_ACCOUNT_EMAIL_DOMAIN` | — | 池账号邮箱域名，有池成员后不能改 |
-| `GHCP_POOL_WARMUP_MODEL` | — | 新账号凭据验证使用的模型，写入配置指纹 |
+| `GHCP_POOL_WARMUP_MODEL` | — | 新账号凭据验证使用的模型（写入 `POOL_WARMUP_MODEL`；可以是按顺序尝试的逗号分隔列表）。不进入配置指纹，部署后可以更换：改值后 `azd provision` 或 `azd hooks run postprovision`，Proxy 滚动更新。从旧镜像升级并同时换模型时，在 `GHCP_PROXY_CONFIG_OVERRIDES` 中加入 `"POOL_WARMUP_MODEL_PREVIOUS":"<旧模型>"`；回滚旧镜像前要恢复发布前记录的指纹（[配置参考第 2.3 节](../../docs/user-pool-configuration-reference.md)） |
 | `GHCP_CONFIG_APPROVED` | 未设置 | 核对第 4 步打印的摘要后设为 `true`，才会部署应用（对应 base 的 `GHCP_CONFIG_APPROVED` 门禁） |
 | `GHCP_PROXY_REPLICAS` | `2` | Proxy 副本数（2–20）。连接数约 `(副本数 + 1) × 10`，须小于 MySQL `max_connections` |
 | `GHCP_NAMESPACE` | `ghcp` | 应用的 namespace，绑定在 Workload Identity 的联合凭据上，部署后不要更改 |
@@ -449,7 +449,7 @@ Container Insights（`ContainerLogV2`）、AKS / MySQL 指标、App GW 访问与
 | 原环境 | 本部署 |
 | --- | --- |
 | `ENTERPRISE_SLUG`、`ENTERPRISE_SHORTCODE`（GHE.com 为子域） | `GHCP_ENTERPRISE_SLUG`、`GHCP_ENTERPRISE_SHORTCODE`（`GHCP_GHE_SUBDOMAIN`），`GHCP_GITHUB_HOSTING` |
-| `POOL_ACCOUNT_EMAIL_DOMAIN`、`POOL_WARMUP_MODEL` | `GHCP_POOL_ACCOUNT_EMAIL_DOMAIN`、`GHCP_POOL_WARMUP_MODEL` |
+| `POOL_ACCOUNT_EMAIL_DOMAIN`、`POOL_WARMUP_MODEL` | `GHCP_POOL_ACCOUNT_EMAIL_DOMAIN`、`GHCP_POOL_WARMUP_MODEL`（预热模型要更换时，把原值写进 `GHCP_PROXY_CONFIG_OVERRIDES` 的 `POOL_WARMUP_MODEL_PREVIOUS`） |
 | 其他进入配置指纹的 Proxy 变量（`PROVISIONAL_LEASE_TTL_SECONDS`、`PREWARM_POLL_SECONDS`、`PREWARM_CONCURRENCY`、`POOL_LOGIN_MAX_PENDING`、`POOL_EXHAUSTED_RETRY_AFTER_SECONDS`、`POOL_REQUEST_TIMEOUT_SECONDS`） | 与 base 默认值（300、5、5、5、30、120）不同的，写进 `GHCP_PROXY_CONFIG_OVERRIDES` |
 | `POOL_INFERENCE_TIMEOUT_SECONDS`（设置过时） | `GHCP_PROXY_CONFIG_OVERRIDES`，例如 `{"POOL_INFERENCE_TIMEOUT_SECONDS":"600"}` |
 | `GITHUB_API_BASE_URL`（经出口网关时） | `GHCP_GITHUB_API_BASE_URL` |

@@ -9,7 +9,7 @@
 - **启动配置**：进程启动时读取，改环境变量后需重新创建容器/Pod。修改宿主机 `.env` 不会自动更新已有容器。
 - **首次种子**：只有首次创建数据库设置行时使用；已有数据库以持久化值为准。
 - **在线 Settings**：通过带 `expectedVersion` 的 API/UI 修改并持久化；不是环境变量。
-- **MySQL 池不变量**：写入配置指纹。已有池不能只改环境变量重启，所有副本必须一致且与数据库指纹匹配。
+- **MySQL 池不变量**：写入配置指纹。已有池不能只改环境变量重启，所有副本必须一致且与数据库指纹匹配。预热模型（`POOL_WARMUP_MODEL`）不属于不变量（第 2.3 节）。
 - **Compose 输入**：只控制 YAML 插值；只有被 environment/ports/volumes 引用的值才会生效。
 - **源码常量**：没有生产环境变量入口，修改需要代码变更和验证。
 - **企业 registry**：`ENTERPRISE_REGISTRY_FILE` 指向的 JSON，Proxy、SSO、Login 启动时读取一次并严格校验，不热加载，修改后需重启这三个服务。
@@ -33,7 +33,8 @@
 | `PREWARM_CONCURRENCY` | `5` | 1–20 | 单个活跃调度器同时执行的账号阶段数，不是浏览器数量 | MySQL 不变量；现有离线工具可受控调整 |
 | `POOL_LOGIN_MAX_PENDING` | `5` | 1–100 | 池中尚未明确结束的 Login 派发/等待预留上限，不是 Login 实际并发 | MySQL 不变量；现有离线工具可受控调整 |
 | `POOL_EXHAUSTED_RETRY_AFTER_SECONDS` | `30`秒 | 1–3600秒 | `pool_exhausted` 的 Retry-After；也用于缺少有效上游时间时的默认冷却 | MySQL 不变量 |
-| `POOL_WARMUP_MODEL` | 无可用默认，启用池时必填 | 非空模型名 | 新账号凭据验证所用模型；模型必须实际可用 | MySQL 不变量 |
+| `POOL_WARMUP_MODEL` | 无可用默认，启用池时必填 | 一个模型名，或按顺序排列的逗号分隔列表；条目不能为空 | 新账号凭据验证所用模型：依次尝试，用第一个能解析的；模型必须实际可用 | 启动配置，可以随滚动更新修改（第 2.3 节）；不再进入 MySQL 指纹 |
+| `POOL_WARMUP_MODEL_PREVIOUS` | 未设置 | 逗号分隔的模型名；条目不能为空 | 只在 MySQL 下使用：数据库指纹还是旧镜像按旧算法（含预热模型）写入时，列出以前用过的预热模型，让新镜像启动时自动升级指纹 | 启动配置（第 2.3 节）；升级完成后可删除 |
 | **`POOL_INFERENCE_TIMEOUT_SECONDS`** | **未设置，回退到旧请求时限** | **5–600秒，需包含本次改动的新版镜像** | **只控制Messages/Chat/Responses真实推理请求的总时限与hold；不改变目录、count_tokens或后台预算** | **启动配置，独立于PoolConfig和MySQL指纹；仅支持该参数的新镜像生效** |
 | **`POOL_REQUEST_TIMEOUT_SECONDS`** | **`120`秒** | **5–600秒** | **从进入池准入到完整响应结束的总截止时间，包含等待和流式输出；持续收到数据不会重置计时**。还用于 hold 和后台预配请求预算 | **MySQL 不变量，当前离线并发工具不能调整此项** |
 
@@ -76,9 +77,40 @@
 | `state` | `default` 升级后为 `active`；新企业为 `draft` | `draft→active`、`active→draining`、`draining→active`；激活和恢复前实时检查三方就绪，未就绪返回 409 `enterprise_not_ready` | 只有 `active` 企业参与补货和分配 |
 | `policyVersion` | `1` | 非手工配置项 | 请求体 `expectedVersion`；不一致返回 409 `policy_version_conflict` |
 
-这些业务设置在 Console 修改；不要以为改启动 env 会覆盖迁入的数据。临时 TTL、轮询、两个并发、耗尽 Retry-After、预热模型、请求总时限属于 MySQL 指纹不变量；池账号域名改由企业身份指纹保护（见上表）。
+这些业务设置在 Console 修改；不要以为改启动 env 会覆盖迁入的数据。临时 TTL、轮询、两个并发、耗尽 Retry-After、请求总时限属于 MySQL 指纹不变量（预热模型不再属于，见第 2.3 节）；池账号域名改由企业身份指纹保护（见上表）。
 
 依据：[池配置](../src/proxy/src/userPool/config.ts)、[请求总时限](../src/proxy/src/userPool/runtime.ts)、[MySQL 初始化/指纹](../src/proxy/src/userPool/mysqlStore.ts)、[企业池策略接口](../src/proxy/src/routes/enterprisesApi.ts)、[现有并发维护工具](../upgrade/user-pool-mysql/reconfigure-concurrency.ts)。
+
+### 2.3 更换预热模型（`POOL_WARMUP_MODEL`）
+
+预热模型只决定新账号开通后用哪个模型发一次验证请求（warmup），与调用方能用哪些模型无关。GitHub Copilot 下线某个模型前，要把它换成仍可用的模型。从包含本改动的镜像起：
+
+- **不再进入 MySQL 配置指纹**：副本之间可以不同，可以随滚动更新修改。SQLite 没有配置指纹，改环境变量后重启即可。
+- **可以写成按顺序排列的列表**，例如 `claude-haiku-5.5,claude-haiku-4.5`：开户验证时依次尝试，用第一个能解析的模型（路径选择与以前相同：依次尝试 Messages、Chat Completions、Responses）；都不能解析时才记 `warmup_model_unavailable`。条目不能为空（`a,,b`、首尾逗号），否则 Proxy 拒绝启动。只写一个值时行为与以前完全相同。
+- **已有 MySQL 数据库自动升级指纹**：旧镜像写入的指纹还包含预热模型。新镜像启动时，在迁移锁内比较数据库中的 `user_pool_settings.config_fingerprint`：
+  - 已是新算法的值：不改动。
+  - 等于旧算法下用当前 `POOL_WARMUP_MODEL`（原样，或列表中任一条目）算出的值：改写为新值。
+  - 等于旧算法下用 `POOL_WARMUP_MODEL_PREVIOUS` 中任一模型算出的值：改写为新值。
+  - 其他情况：与以前一样报 `Pool configuration differs between Proxy replicas`，拒绝启动，不改数据。
+
+  `MYSQL_AUTO_MIGRATE=false` 时同样执行（只改 `user_pool_settings` 的一行数据，Proxy 运行账号本来就有这张表的 UPDATE 权限）。改写是比较后写入（compare-and-set），可以重复执行：多个副本同时启动时依次获得迁移锁，后启动的看到的已经是新值。
+
+**一次滚动发布同时升级镜像和换模型：**
+
+1. 先确认新模型在每个企业的 Copilot 模型策略中已启用（例如用池账号调用 `GET /v1/models`）。
+2. 记录当前指纹，留作回滚：`SELECT config_fingerprint FROM user_pool_settings WHERE id = 1;`
+3. 把 `POOL_WARMUP_MODEL` 设为新模型，`POOL_WARMUP_MODEL_PREVIOUS` 设为旧值（就是旧镜像使用的 `POOL_WARMUP_MODEL` 原样），连同新镜像一起滚动发布。也可以把旧模型留在列表末尾（例如 `新模型,旧模型`），这时不设 `POOL_WARMUP_MODEL_PREVIOUS` 也能升级指纹；但旧模型下线后要把它从列表删掉，避免每次开户多试一次。
+   - Azure（`deploy/azure`）：`azd env set GHCP_POOL_WARMUP_MODEL <新模型>`，并在 `GHCP_PROXY_CONFIG_OVERRIDES` 中加入 `"POOL_WARMUP_MODEL_PREVIOUS":"<旧模型>"`（保留已有的其他键），然后 `azd provision` 或 `azd hooks run postprovision`。渲染脚本不需要改动。
+4. 发布完成后，确认指纹已变（与第 2 步记录的值不同）、新账号能变成 Ready。`POOL_WARMUP_MODEL_PREVIOUS` 之后不再起作用，可以在下次变更时删除。以后再换模型只需修改 `POOL_WARMUP_MODEL` 并滚动重启，不需要 `POOL_WARMUP_MODEL_PREVIOUS`。
+
+**滚动期间与回滚：**
+
+- 已在运行的旧镜像副本不受影响（指纹只在启动时校验），继续用旧模型验证新账号。第一个新镜像副本启动后指纹被改写，此后**旧镜像副本一旦重启（崩溃、被驱逐、节点维护）就会拒绝启动**，报 `Pool configuration differs between Proxy replicas`。Kubernetes 中旧镜像 Pod 重启时读到的是已经改过的 ConfigMap（新的 `POOL_WARMUP_MODEL`），所以即使指纹还没被改写也会同样拒绝启动。滚动发布期间这是可以接受的：新镜像副本会接替它。
+- 回滚到旧镜像：先把指纹改回第 2 步记录的值（`UPDATE user_pool_settings SET config_fingerprint = '<记录的值>' WHERE id = 1;`），旧镜像使用原来的 `POOL_WARMUP_MODEL`，再发布旧镜像。仍在运行的新镜像副本不受影响；之后任何新镜像副本启动时会再次自动升级指纹。不要写入其他值：这一步只是恢复同一部署原来的值。
+- 只回滚预热模型、不回滚镜像：直接改 `POOL_WARMUP_MODEL` 并滚动重启，不需要动数据库。
+- 离线并发维护工具（`upgrade/user-pool-mysql/reconfigure-concurrency.ts`）按新算法核对指纹：使用前先让新镜像的 Proxy 启动过一次，完成指纹升级。
+
+依据：[指纹与自动升级](../src/proxy/src/userPool/mysqlMigrations.ts)、[开户验证](../src/proxy/src/userPool/provisioner.ts)、[池配置](../src/proxy/src/userPool/config.ts)。
 
 ## 3. Proxy 通用启动配置
 

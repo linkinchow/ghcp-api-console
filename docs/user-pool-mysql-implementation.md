@@ -33,7 +33,7 @@
 | --- | --- | --- |
 | `ACCOUNT_ROUTING_MODE` / `STORAGE_DRIVER` | `caller-lease` / `mysql` | 由新 overlay 固定 |
 | `POOL_ACCOUNT_EMAIL_DOMAIN` | 必填；例如 `pool.example.test` | 持久化域名 + fingerprint |
-| `POOL_WARMUP_MODEL` | 必填；使用该部署已批准且可用的模型 ID | fingerprint；填写本身不执行 warmup |
+| `POOL_WARMUP_MODEL` | 必填；使用该部署已批准且可用的模型 ID，可以是按顺序尝试的逗号分隔列表 | 不进入 fingerprint，可以随滚动更新更换（[配置参考第 2.3 节](user-pool-configuration-reference.md)）；填写本身不执行 warmup |
 | `READY_IDLE_TARGET` | 10；0–10000 且不超过 cap | 仅首次 seed，以后改共享 `idle_target` |
 | `POOL_MAX_ACCOUNTS` | 100；1–10000 | 仅首次 seed，以后改共享 `max_accounts` |
 | `CALLER_LEASE_TTL_SECONDS` | 172800；60–2592000 | 仅首次 seed，以后改共享 `lease_seconds` |
@@ -227,7 +227,7 @@ npm run upgrade:user-pool-mysql -- --sqlite /safe/offline/backup.sqlite --dry-ru
 - migration 账号具备建 schema、DML、校验与 advisory lock 权限；内建连接池 `MYSQL_CONNECTION_LIMIT` 3–100，默认 3。programmatic 注入池至少三个连接。
 - 安全环境注入 `MYSQL_URL`；工具拒绝 `--mysql-url` 和 URL query overrides，不读取 `.env`。不要把密码/连接串写在参数或执行记录中。
 - 对非 loopback 目标必须 `MYSQL_SSL_MODE=verify-ca` 且 `MYSQL_SSL_CA_PATH` 指向**迁移进程可读的** CA。此时不是容器内路径，除非迁移进程确实在挂有该文件的容器内。disabled/required 只允许 loopback。
-- 注入正式部署的 `POOL_WARMUP_MODEL` 及全部不变量，包括 `POOL_LOGIN_MAX_PENDING`；backup 提供 domain 和可变 settings，显式冲突域名会拒绝。未指定的不变量使用当前 `readPoolConfig` 默认值。导入 seed 的 fingerprint 必须与后续每个 Proxy 完全一致，不能用临时模型值先导入再改 env。
+- 注入正式部署的 `POOL_WARMUP_MODEL` 及全部不变量，包括 `POOL_LOGIN_MAX_PENDING`；backup 提供 domain 和可变 settings，显式冲突域名会拒绝。未指定的不变量使用当前 `readPoolConfig` 默认值。导入 seed 的 fingerprint 必须与后续每个 Proxy 完全一致（预热模型不在 fingerprint 中）。
 
 确认隔离后运行：
 

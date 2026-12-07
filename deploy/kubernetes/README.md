@@ -137,7 +137,7 @@ data:
   POOL_WARMUP_MODEL: <账号可用的模型>
 ```
 
-**首次启动前定下来、之后不能改的值**（新部署指南第 4.7 节）：`GITHUB_BASE_URL`、`ENTERPRISE_SLUG`、`ENTERPRISE_SHORTCODE`、`POOL_ACCOUNT_EMAIL_DOMAIN`；以及进入共享配置指纹的 `POOL_WARMUP_MODEL`、`PROVISIONAL_LEASE_TTL_SECONDS`、`PREWARM_POLL_SECONDS`、`PREWARM_CONCURRENCY`、`POOL_LOGIN_MAX_PENDING`、`POOL_EXHAUSTED_RETRY_AFTER_SECONDS`、`POOL_REQUEST_TIMEOUT_SECONDS`。
+**首次启动前定下来、之后不能改的值**（新部署指南第 4.7 节）：`GITHUB_BASE_URL`、`ENTERPRISE_SLUG`、`ENTERPRISE_SHORTCODE`、`POOL_ACCOUNT_EMAIL_DOMAIN`；以及进入共享配置指纹的 `PROVISIONAL_LEASE_TTL_SECONDS`、`PREWARM_POLL_SECONDS`、`PREWARM_CONCURRENCY`、`POOL_LOGIN_MAX_PENDING`、`POOL_EXHAUSTED_RETRY_AFTER_SECONDS`、`POOL_REQUEST_TIMEOUT_SECONDS`。`POOL_WARMUP_MODEL` 不进入指纹，部署后可以随滚动更新更换（[配置参考第 2.3 节](../../docs/user-pool-configuration-reference.md)）。
 
 **SSO 对外地址**：`SSO_PUBLIC_BASE_URL` 必须同时能被 Login Pod 内的 Chromium 和管理员浏览器访问（GitHub 服务端从不主动连接 SSO）。常见做法是 `components/ingress-sso` 的内网 Ingress 主机名；此时 Login Pod 也要能解析该主机名（例如 AKS 关联了私有 DNS 区域），否则在 overlay 中给 `ghcp-login` 补 `hostAliases` 指向 Ingress 的内网地址。只用集群内地址（`http://ghcp-sso.<namespace>.svc.cluster.local:7001`）时 Login 可以工作，但管理员无法在自己的浏览器里完成 GitHub 的 SAML 登录（[网络说明](../../guidance/network-deployment.md) 第 2 节）。
 

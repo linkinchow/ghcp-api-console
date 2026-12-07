@@ -401,9 +401,10 @@ test('isolated MySQL 8 copy, content verification, rollback and concurrent-impor
     assert.equal(Number(settings[0].owner_until), 0);
     assert.equal(Number(settings[0].version), 7);
     assert.equal(Number(settings[0].next_ordinal), 3);
-    // Multi-enterprise fingerprint: the account domain is covered by the enterprise identity instead.
+    // Multi-enterprise fingerprint: the account domain is covered by the enterprise identity instead, and the
+    // warmup model is not a shared invariant.
     const { idleTarget: _idle, maxAccounts: _max, leaseSeconds: _lease, enabled: _enabled, callerDomain: _legacy,
-      accountDomain: _domain, ...invariants } = normalizePoolConfig(poolConfig);
+      accountDomain: _domain, warmupModel: _warmup, ...invariants } = normalizePoolConfig(poolConfig);
     assert.equal(settings[0].config_fingerprint, createHash('sha256')
       .update(JSON.stringify(Object.entries(invariants).sort(([a], [b]) => a.localeCompare(b)))).digest('hex'));
     assert.equal(Number(settings[0].max_accounts), 15, 'the retired settings cap is copied as stored');

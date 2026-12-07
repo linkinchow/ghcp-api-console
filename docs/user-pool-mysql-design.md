@@ -20,18 +20,19 @@ SSO、Login 的内部调用/回调和 Console 的 Proxy 请求使用统一的 `P
 
 ### 2.1 MySQL 持久化配置约束
 
-`MysqlPoolStore.initialize()` 持久化并核对 `account_domain` 和 SHA-256 `config_fingerprint`。fingerprint 对 `PoolConfig` 中除 `idleTarget`、`maxAccounts`、`leaseSeconds`、`enabled` 和旧 `callerDomain` 外的**全部不变量选项**排序后计算。当前包括：
+`MysqlPoolStore.initialize()` 持久化并核对 `account_domain` 和 SHA-256 `config_fingerprint`。fingerprint 对 `PoolConfig` 中除 `idleTarget`、`maxAccounts`、`leaseSeconds`、`enabled`、旧 `callerDomain` 和预热模型（`warmupModel`、`previousWarmupModels`）外的**全部不变量选项**排序后计算（单企业版还包括 `POOL_ACCOUNT_EMAIL_DOMAIN`；多企业版起它由企业身份指纹保护）。当前包括：
 
-- `POOL_ACCOUNT_EMAIL_DOMAIN`、`POOL_WARMUP_MODEL`；
 - `PROVISIONAL_LEASE_TTL_SECONDS`、`PREWARM_POLL_SECONDS`；
 - `PREWARM_CONCURRENCY`、`POOL_LOGIN_MAX_PENDING`（默认 **5**）；
 - `POOL_EXHAUSTED_RETRY_AFTER_SECONDS`、`POOL_REQUEST_TIMEOUT_SECONDS`。
 
 `READY_IDLE_TARGET`、`POOL_MAX_ACCOUNTS`、`CALLER_LEASE_TTL_SECONDS` 只在首次初始化时作为种子；以后以共享 settings 为准，通过带版本号的管理操作修改 `idle_target`、`max_accounts`、`lease_seconds` 和 `paused`。
 
-**fingerprint 不是“副本之间当时一致即可”的提示，而是现有数据库的不可变初始化约束。** 即使重启全部副本或池为空，单改环境变量也不会更新已持久化的 fingerprint。域名、模型、并发、Login 上限或其他不变量的变化，需要事先审查的持久化配置变更/迁移与一致性 rollout 方案；当前管理 API 不提供自动改写 fingerprint 的操作。不得删 settings 行或手改 hash 绕过保护。以后新增不变量也必须纳入旧数据库的升级计划。
+**fingerprint 不是“副本之间当时一致即可”的提示，而是现有数据库的不可变初始化约束。** 即使重启全部副本或池为空，单改环境变量也不会更新已持久化的 fingerprint。域名、并发、Login 上限或其他不变量的变化，需要事先审查的持久化配置变更/迁移与一致性 rollout 方案；当前管理 API 不提供自动改写 fingerprint 的操作。不得删 settings 行或手改 hash 绕过保护。以后新增不变量也必须纳入旧数据库的升级计划。
 
-fingerprint 先规范化 programmatic `PoolConfig` 的可选 `prewarmConcurrency`/`loginMaxPending` 默认值为 5，验证范围后再排序 hash；省略值与实际 parser 默认配置等价，null/无效值拒绝。实际 importer → `readPoolConfig` 启动已有隔离回归。已部署的完整 parser 配置 hash 不变；旧开发候选以省略字段生成的 hash 不自动改写，须离线重新演练或另行审查迁移，不能手改 hash 绕过。
+**预热模型不是不变量。** `POOL_WARMUP_MODEL` 只选择验证新凭据所用的模型（可写成按顺序尝试的逗号分隔列表），副本之间可以不同，可以随滚动更新修改。旧镜像的 fingerprint 还包含它，所以每次启动在迁移锁内（`MYSQL_AUTO_MIGRATE=false` 时也执行，只改数据）先做一次幂等升级：已是新值不动；等于旧算法下用当前 `POOL_WARMUP_MODEL`（原样或任一条目）或 `POOL_WARMUP_MODEL_PREVIOUS` 中任一模型算出的值时，用 compare-and-set 改写为新值；其他值仍报 `Pool configuration differs between Proxy replicas`。并发启动的副本在锁上排队，后来者读到的已是新值。已运行的旧镜像副本不受影响；改写后旧镜像副本重启会拒绝启动，回滚旧镜像前须恢复发布前记录的 fingerprint。操作步骤见[配置参考第 2.3 节](user-pool-configuration-reference.md)。SQLite 没有 fingerprint，预热模型一直可以改。
+
+fingerprint 先规范化 programmatic `PoolConfig` 的可选 `prewarmConcurrency`/`loginMaxPending` 默认值为 5，验证范围后再排序 hash；省略值与实际 parser 默认配置等价，null/无效值拒绝。实际 importer → `readPoolConfig` 启动已有隔离回归。已部署的完整 parser 配置 hash 不变（移除预热模型带来的变化由上面的自动升级处理）；旧开发候选以省略字段生成的 hash 不自动改写，须离线重新演练或另行审查迁移，不能手改 hash 绕过。
 
 ## 3. 存储、时间与事务边界
 

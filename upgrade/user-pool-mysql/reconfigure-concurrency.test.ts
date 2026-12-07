@@ -103,7 +103,9 @@ function fixture() {
 test('fingerprint equals independent current runtime formula, defaults normalize, mutable seeds excluded', () => {
   const config = readPoolConfig(oldEnv);
   // Multi-enterprise rule: the account domain is part of the enterprise identity, not the pool fingerprint.
-  const { enabled, idleTarget, maxAccounts, leaseSeconds, callerDomain, accountDomain, ...invariants } = config;
+  // The warmup model only selects how a new credential is verified: replicas may differ on it.
+  const { enabled, idleTarget, maxAccounts, leaseSeconds, callerDomain, accountDomain, warmupModel,
+    ...invariants } = config;
   const legacy = createHash('sha256').update(JSON.stringify(Object.entries(invariants).sort(([a], [b]) => a.localeCompare(b)))).digest('hex');
   assert.equal(concurrencyConfigFingerprint(config), legacy);
   assert.equal(concurrencyConfigFingerprint({ ...config, idleTarget: 0, maxAccounts: 3, enabled: false }), legacy);
@@ -111,6 +113,7 @@ test('fingerprint equals independent current runtime formula, defaults normalize
     concurrencyConfigFingerprint({ ...config, prewarmConcurrency: 5, loginMaxPending: 5 }));
   assert.notEqual(concurrencyConfigFingerprint(readPoolConfig(newEnv)), legacy);
   assert.equal(concurrencyConfigFingerprint({ ...config, accountDomain: 'other.invalid' }), legacy);
+  assert.equal(concurrencyConfigFingerprint({ ...config, warmupModel: 'other' }), legacy);
 });
 test('changes only fingerprint; preserves every other table and completed task correlation', async () => {
   const { f, options } = fixture();

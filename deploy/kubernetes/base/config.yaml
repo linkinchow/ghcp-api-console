@@ -52,8 +52,11 @@ data:
   MYSQL_SSL_CA_PATH: /run/mysql-ca/ca.pem
   # 池账号邮箱域名（default.pool.accountDomain）：有池成员后不能修改。
   POOL_ACCOUNT_EMAIL_DOMAIN: REPLACE_POOL_ACCOUNT_EMAIL_DOMAIN
-  # 新账号凭据验证使用的模型；与下面 6 项一起写入共享配置指纹，所有副本必须一致，首次启动前定下来。
+  # 新账号凭据验证使用的模型（可以是按顺序尝试的逗号分隔列表）。不进入配置指纹，可以随滚动更新更换。
   POOL_WARMUP_MODEL: REPLACE_POOL_WARMUP_MODEL
+  # 可选：从旧镜像升级并同时更换预热模型时，写旧值（docs/user-pool-configuration-reference.md 第 2.3 节）。
+  # POOL_WARMUP_MODEL_PREVIOUS: <旧模型>
+  # 下面 6 项写入共享配置指纹，所有副本必须一致，首次启动前定下来。
   PROVISIONAL_LEASE_TTL_SECONDS: "300"
   PREWARM_POLL_SECONDS: "5"
   PREWARM_CONCURRENCY: "5"
