@@ -16,10 +16,10 @@ const root = path.resolve(directory, '../..');
 const env = { ...process.env, KUBECONFIG: path.join(os.tmpdir(), `ghcp-no-kubeconfig-${randomUUID()}`) };
 
 const DIGESTS = {
-  proxy: 'sha256:98c4c720db3189d53536885cfd1e521954f3b2989333e27784d6387edad63dec',
+  proxy: 'sha256:eb1c7f23aede511f6d147edeeadc0c65228cac0992f95e8abe2b6819e0605dc6',
   sso: 'sha256:12d60ca0b55e593bb5163d044b906640f033b9a2e767568dea7fb30ac8a35919',
   login: 'sha256:4481f51701fc23c8f78b1bbe4e4c6eb41b0fe9fc6b4d5e8ae897f9add1263bec',
-  console: 'sha256:91a02afbbba6913a81ab252213a632508cd68610cf6d73d99543b6e731f12fb8',
+  console: 'sha256:a7ec6f2df18d22680c5ec21e4e0f062f66cf04b8e1d44360cfbb00ebb57551de',
 };
 const SERVICES = Object.keys(DIGESTS);
 // Proxy spread on AKS: nodes (base) and zones (azure-aks component), both soft and per ReplicaSet (sorted by key).

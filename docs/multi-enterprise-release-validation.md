@@ -1,6 +1,60 @@
 # 多企业版发布验证记录
 
-本文记录多企业版（multi-enterprise / multi-slug SSO）候选镜像的发布前验证结果。设计见 [multi-enterprise-design.md](multi-enterprise-design.md)，升级步骤见 [multi-enterprise-upgrade-guide.md](multi-enterprise-upgrade-guide.md)。r4（`multi-ea1a29e-amd64-r4`）的验证记录在最前，它修复了非流式推理被限制在约 300 秒的问题；r3（`multi-f43f27e-amd64-r3`）受该问题和 qs 的 CVE-2026-110816 影响；r2（`multi-4922a4a-amd64-r2`）受 CVE-2026-111181 影响，已被 r3 取代；此前发布的 r1（`multi-41ecffc-amd64-r1`）记录保留在后半部分。
+本文记录多企业版（multi-enterprise / multi-slug SSO）候选镜像的发布前验证结果。设计见 [multi-enterprise-design.md](multi-enterprise-design.md)，升级步骤见 [multi-enterprise-upgrade-guide.md](multi-enterprise-upgrade-guide.md)。r5（`multi-09eaf07-amd64-r5`，只更新 Proxy 和 Console）的记录在最前；r4（`multi-ea1a29e-amd64-r4`）它修复了非流式推理被限制在约 300 秒的问题；r3（`multi-f43f27e-amd64-r3`）受该问题和 qs 的 CVE-2026-110816 影响；r2（`multi-4922a4a-amd64-r2`）受 CVE-2026-111181 影响，已被 r3 取代；此前发布的 r1（`multi-41ecffc-amd64-r1`）记录保留在后半部分。
+
+## r5：multi-09eaf07-amd64-r5（已发布，只更新 Proxy 和 Console）
+
+源码：集成分支 `feat/multi-r5-integration` 的 `09eaf07`。SSO、Login 沿用 r4 的镜像（这些服务没有改动）。
+
+### 0. 与 r4 相比的变更
+
+| 来源 | 变更 |
+| --- | --- |
+| 上游 ef0ebaf + 3f58b1b | 内联 base64 图片在转发前上传为 Copilot 附件并改用 URL（`PROXY_IMAGE_UPLOAD_MODE`，默认 `always`）；Proxy 入站上限改为 `PROXY_MAX_REQUEST_BODY_MB`（默认 64）；Codex 自定义工具结果中的 GitHub 图片 URL 修复。按企业、按池成员使用各自的上传地址和凭据 |
+| 上游 4bfa882 | LLM 调用返回 401 时先用同一 token 调 `GET /models` 复核：确认 401 才使凭据失效；token 仍有效时回 400 `invalid_request_error`，池成员不失效、不冷却；无法判定时保留凭据并透传 401 |
+| 上游 8ff2584 + 24f110b | Claude Code auto mode 的 safeguards 用 Copilot 低成本模型判断（`PROXY_SAFEGUARDS_MODE`、`PROXY_SAFEGUARDS_CLASSIFIER_MODEL`、`PROXY_SAFEGUARDS_TIMEOUT_SECONDS`），分类调用使用本次请求的企业和池成员凭据；支持 `X-Interaction-Id` |
+| 本仓库 | 账号池预热模型移出 MySQL 配置指纹：启动时自动把旧指纹改写为新算法，`POOL_WARMUP_MODEL_PREVIOUS` 允许一次发布即更换预热模型；`POOL_WARMUP_MODEL` 支持按顺序的备选列表 |
+| 本仓库 | 错误诊断：列表和详情改读索引（`.idx`），正文上限 `PROXY_ERROR_DIAGNOSTICS_MAX_BODY_KB`（默认 512），不脱敏模式下也始终掩码凭据 header，写入等待上限 `PROXY_ERROR_DIAGNOSTICS_WRITE_TIMEOUT_MS`（默认 3000） |
+| 本仓库 | HTTP 200 响应里的上游错误（`finish_reason: "error"`、`error` 事件、`response.failed`）照常透传，但请求统计记为失败并写一条诊断 |
+| 本仓库 | Proxy 按 ReplicaSet 打散（`matchLabelKeys: [pod-template-hash]`），AKS 上另按可用区打散（均为 ScheduleAnyway） |
+
+### 1. 镜像
+
+用 `deploy/images/Dockerfile.release`（`RELEASE_LINE=multi`，Node 22）在本地构建。
+
+| 组件 | 本地镜像 | 镜像 ID |
+| --- | --- | --- |
+| Proxy | `ghcp-proxy:multi-09eaf07-amd64-r5` | `sha256:f536b2791bed69a49862bda73e3c788293a335e0939ac666da8c91cf11e6e976` |
+| Console | `ghcp-console:multi-09eaf07-amd64-r5` | `sha256:e1764048b342be25841facf3773e3a591447cbcc5c6df8611058c33e8d9bf04a` |
+
+### 2. 单元与集成测试（提交 `09eaf07`）
+
+- 类型检查：全部 workspace 与升级工具通过。
+- Proxy：762 个，728 通过，30 跳过（需要 MySQL），4 失败。这 4 个在 Windows + Node 26 上失败（worker-thread 测试的 OpenSSL 熵错误、undici `invalid onError method`），在 main 上同样失败；在 Node 22 容器中重跑这 4 个文件：47 个，32 通过，0 失败，15 跳过。
+- Console 36/36，shared 148/148，`deploy/kubernetes` 25/25，`deploy/azure/azure.test.mjs` 22/22。
+- 预热模型指纹升级另用一次性 MySQL 8.4 容器运行集成测试：`mysqlEnterpriseMigrations.integration` 13/13（含从 r4 升级换模型、两种迁移模式、3 副本并发启动），`mysqlStore`/`mysqlLifecycle`/`mysqlMigrationLock` 54/54。
+
+### 3. Azure 测试环境（mock 上游）
+
+部署到 Azure 测试环境（AKS 两个可用区，MySQL，Azure Files 共享诊断，不脱敏），上游为 mock：
+
+- 新镜像带 `POOL_WARMUP_MODEL=claude-haiku-5.5,<原模型>` 与 `POOL_WARMUP_MODEL_PREVIOUS=<原模型>` 滚动发布，Proxy 正常启动（指纹已升级）；12 个失败账号重新开户时，列表中第一个模型不可用，自动改用第二个，全部就绪。
+- 内容导致的 401（token 有效）：客户端得到 400，成员状态和 `reauth_count` 不变，同一调用方继续可用。凭据确实失效的成员：确认 401 后失效并自动重新登录，全部恢复。
+- HTTP 200 流中的 `error` 事件：照常透传，请求统计记为 `Upstream in-band error (<诊断 ID>): …`，两个 Pod 都能读到该诊断；不脱敏模式下 `authorization` header 显示为 `<masked …>`，记录中不含 API key 和 OAuth token；诊断详情读取约 100–330 ms，日志文件旁有 `.idx`。
+- 滚动后两个 Proxy Pod 分别在两个可用区。
+
+未验证：图片上传为附件（mock 不支持上传接口，只有单元与集成测试）；Claude Code auto mode safeguards 的端到端调用（只有单元与集成测试）；真实 GHE.com / Copilot。
+
+### 4. 发布
+
+已发布到 Docker Hub（2026-12-08）：
+
+| 组件 | 按 digest 引用 |
+| --- | --- |
+| Proxy | `docker.io/linkinchow/ghcp-proxy@sha256:eb1c7f23aede511f6d147edeeadc0c65228cac0992f95e8abe2b6819e0605dc6` |
+| SSO（沿用 r4） | `docker.io/linkinchow/ghcp-sso@sha256:12d60ca0b55e593bb5163d044b906640f033b9a2e767568dea7fb30ac8a35919` |
+| Login（沿用 r4） | `docker.io/linkinchow/ghcp-login@sha256:4481f51701fc23c8f78b1bbe4e4c6eb41b0fe9fc6b4d5e8ae897f9add1263bec` |
+| Console | `docker.io/linkinchow/ghcp-console@sha256:a7ec6f2df18d22680c5ec21e4e0f062f66cf04b8e1d44360cfbb00ebb57551de` |
 
 ## r4：multi-ea1a29e-amd64-r4（已发布）
 
