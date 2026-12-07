@@ -403,6 +403,20 @@ test('renderer: internal-only github.com environment renders and fills every Azu
     assert.equal(named(objects, 'ConfigMap', 'ghcp-proxy-config').data.PROXY_ERROR_DIAGNOSTICS_ENABLED, 'false');
     const proxySpec = named(objects, 'Deployment', 'ghcp-proxy').spec.template.spec;
     assert.deepEqual(proxySpec.volumes.find((v) => v.name === 'data').emptyDir, { sizeLimit: '1Gi' });
+    // Spread across zones and nodes, soft (a full zone or a single node never blocks a rollout) and per ReplicaSet
+    // (old pods are not counted while the new ones are placed); the renderer's Deployment patches keep both.
+    assert.deepEqual(
+      [...proxySpec.topologySpreadConstraints].sort((a, b) => a.topologyKey.localeCompare(b.topologyKey)),
+      ['kubernetes.io/hostname', 'topology.kubernetes.io/zone'].map((topologyKey) => ({
+        maxSkew: 1,
+        topologyKey,
+        whenUnsatisfiable: 'ScheduleAnyway',
+        labelSelector: { matchLabels: { 'app.kubernetes.io/name': 'ghcp-proxy' } },
+        matchLabelKeys: ['pod-template-hash'],
+      })));
+    for (const service of ['sso', 'login', 'console']) {
+      assert.equal(named(objects, 'Deployment', `ghcp-${service}`).spec.template.spec.topologySpreadConstraints, undefined, service);
+    }
     assert.ok(!proxySpec.volumes.some((v) => v.persistentVolumeClaim), 'no shared diagnostics volume by default');
     assert.ok(!proxySpec.containers[0].env.some((e) => e.name === 'PROXY_ERROR_DIAGNOSTICS_SHARED'));
     assert.ok(!objects.some((o) => o.kind === 'PersistentVolume'));

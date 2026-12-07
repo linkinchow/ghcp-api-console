@@ -48,7 +48,7 @@ deploy/kubernetes/
 
 | 项目 | 取值 | 原因 |
 | --- | --- | --- |
-| Proxy 副本与更新 | 2 个，`RollingUpdate`（`maxSurge: 1`、`maxUnavailable: 0`），PDB `minAvailable: 1`，跨节点分散（`ScheduleAnyway`） | 无状态，租约在 MySQL，任何副本都能服务同一个调用方；Service 不需要会话粘滞 |
+| Proxy 副本与更新 | 2 个，`RollingUpdate`（`maxSurge: 1`、`maxUnavailable: 0`），PDB `minAvailable: 1`，跨节点分散（`ScheduleAnyway`，`matchLabelKeys: [pod-template-hash]`） | 无状态，租约在 MySQL，任何副本都能服务同一个调用方；Service 不需要会话粘滞。`matchLabelKeys` 让每个 ReplicaSet 各自分散，滚动更新时不计入旧 Pod，否则两个新 Pod 可能落在同一节点；`ScheduleAnyway` 让单节点或节点满载时更新不卡在 Pending。base 不加可用区约束：节点缺少 `topology.kubernetes.io/zone` 标签时调度器对它的所有打散约束都不打分，跨节点偏好也会失效。节点都有该标签的集群可以在 overlay 中按 `components/azure-aks/workload-patches.yaml` 补一条（AKS 组件已包含，见 deploy/azure/README.md 第 10.2 节） |
 | SSO、Login、Console | 各 1 个，`strategy: Recreate` | 数据在 SQLite / JSON 文件中，不能被两个 Pod 同时打开；`RollingUpdate` 会短暂出现两个 Pod |
 | 持久卷 | SSO `/data`；Login `/data`、`/logs`；Console `/data`（`admins.json`）；Proxy 无（MySQL） | Console 的管理员文件丢失即回到“未初始化”。只用 RWO 块存储（例如 Azure Disk），不用 NFS / Azure Files：SQLite 的文件锁在共享文件系统上不可靠 |
 | 探针 | Proxy：startup / liveness 用 `/healthz`，readiness 用 `/readyz`（会 ping MySQL）；其他三个都用 `/healthz` | `/healthz` 不访问数据库，MySQL 短暂故障时只摘流量、不重启全部副本；Proxy 迁移完成后才监听，startupProbe 约 300 秒 |

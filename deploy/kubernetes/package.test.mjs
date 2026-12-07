@@ -218,6 +218,16 @@ test('Proxy: 2+ replicas, caller-lease on MySQL, rolling update without unavaila
     assert.equal(container.livenessProbe.httpGet.path, '/healthz');
     assert.equal(container.startupProbe.httpGet.path, '/healthz');
     assert.equal(named(objects, 'Service', 'ghcp-proxy').spec.type, 'ClusterIP');
+    // Node spread only (a zone key would make the scheduler ignore every node without the label, i.e. all nodes of
+    // clusters without zones); soft so a single-node or full cluster never blocks a rollout; per ReplicaSet so the
+    // old pods do not skew where the new ones go.
+    assert.deepEqual(proxy.spec.template.spec.topologySpreadConstraints, [{
+      maxSkew: 1,
+      topologyKey: 'kubernetes.io/hostname',
+      whenUnsatisfiable: 'ScheduleAnyway',
+      labelSelector: { matchLabels: { 'app.kubernetes.io/name': 'ghcp-proxy' } },
+      matchLabelKeys: ['pod-template-hash'],
+    }]);
   }
 });
 
