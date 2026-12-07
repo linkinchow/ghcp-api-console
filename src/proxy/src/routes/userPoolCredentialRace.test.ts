@@ -125,6 +125,8 @@ async function race(engine: 'sqlite' | 'mysql', scenario: Scenario): Promise<voi
   let store: PoolStore | undefined;
   let identity: string | undefined;
   let holdWarmup = false;
+  // The old 401 is re-checked with GET /models; rejecting that one check makes it a confirmed token failure.
+  let rejectVerification = false;
   const calls: Array<{ kind: string; token: string }> = [];
   const createdAt = '2026-01-01T00:00:00.000Z';
   try {
@@ -178,6 +180,11 @@ async function race(engine: 'sqlite' | 'mysql', scenario: Scenario): Promise<voi
       assert.equal(url.origin, defaultProxyEnterprise().endpoints.copilotApiBaseUrl, 'No real services may be called');
       const token = new Headers(init?.headers).get('authorization') ?? '';
       if (url.pathname === '/models') {
+        if (rejectVerification) {
+          rejectVerification = false;
+          calls.push({ kind: 'verify', token });
+          return json({ error: { message: 'synthetic unauthorized' } }, 401);
+        }
         calls.push({ kind: 'catalog', token });
         return json({ data: [{ id: model, capabilities: { endpoints: ['/v1/messages'] } }] });
       }
@@ -248,6 +255,7 @@ async function race(engine: 'sqlite' | 'mysql', scenario: Scenario): Promise<voi
     const leaseRenewals = async () => (await events())
       .filter(event => event.action === 'lease_renewed' && event.lease_id === oldLease.lease_id).length;
     const releaseUnauthorized = async () => {
+      rejectVerification = true;
       responses.unauthorized.resolve(json({ error: { message: 'synthetic unauthorized' } }, 401));
       assert.equal((await bounded(oldUnauthorized, 'old 401 response')).status, 401);
     };
@@ -315,6 +323,8 @@ async function race(engine: 'sqlite' | 'mysql', scenario: Scenario): Promise<voi
     await assertOldNotRenewed();
     assert.equal(calls.filter(call => call.kind === 'old-success').length, 1);
     assert.equal(calls.filter(call => call.kind === 'old-unauthorized').length, 1, 'Failed inference is never replayed');
+    assert.deepEqual(calls.filter(call => call.kind === 'verify'), [{ kind: 'verify', token: `Bearer ${tokenA}` }],
+      'The old 401 is re-checked once with the token that served it');
     assert.ok(calls.filter(call => call.kind.startsWith('old-')).every(call => call.token === `Bearer ${tokenA}`));
 
     // Use the actual production worker/provisioner and its credential-generation pin.
