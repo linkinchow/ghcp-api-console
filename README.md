@@ -230,6 +230,8 @@ cp .env.example .env
 | `GITHUB_API_BASE_URL` | `default` 企业的 GitHub REST API 根地址（SSO 的 Copilot seat、AI Credits；Proxy 的 Models 和 Login 回传 token 的 `/user` 身份核对），默认 `https://api.github.com`；GHE.com 为 `https://api.<subdomain>.ghe.com`（`SCIM_BASE_URL` 同理），未设置时同样自动推导。 |
 | `GITHUB_API_VERSION` | Copilot 请求的 `X-GitHub-Api-Version`，默认 `2026-06-01`。 |
 | `LOGIN_SSO_URL` | `default` 企业的 SSO 登录 URL（Login 的 `SSO_URL`）；其他企业默认 `<该 URL 的 origin>/enterprises/<id>/login`。多企业版中任务请求不能再覆盖登录地址或 selector。Provider 由任务的 `ssoType` 或企业 registry 的 `login.ssoProvider` 决定，不通过环境变量配置。 |
+| `PROXY_IMAGE_UPLOAD_MODE` | Proxy 把内联 base64 图片上传为 Copilot 附件 URL 的策略：默认 `always`，可选 `auto`（上游 body 超过端点上限时才上传）或 `off`；详见 [Proxy 图片上传](./src/proxy/README.md#图片上传)。 |
+| `PROXY_MAX_REQUEST_BODY_MB` | Proxy 入站 JSON body 上限（MiB），默认 `64`；客户端仍以内联 base64 发图，该值决定单个请求能携带多少、多大的图片。 |
 | `AUTH_HEADLESS` | Login Playwright 是否无头运行，默认 `true`。 |
 | `LOG_LEVEL` | 所有服务的结构化日志等级：`debug`、`info`、`warn`、`error`。 |
 | `PROXY_PORT` / `SSO_PORT` / `LOGIN_PORT` / `CONSOLE_PORT` | Compose 暴露到宿主机的端口，不会改变容器内服务端口。 |
@@ -437,6 +439,30 @@ curl "http://localhost:7003/api/enterprises/default/tasks?limit=20" \
 | Proxy 旧 `/api/accounts*` | 保留一个版本，响应带 `Deprecation: true`；列表使用 `DIRECT_MODE_ENTERPRISE_ID` 企业，单个账号按全局 identity 查找。请改用 `/api/enterprises/<id>/accounts*`。 |
 | 其他无作用域的 `/api/*`、`/internal/*` | 返回 `400 enterprise_scope_required`，不会回落到 `default`（例如旧的 `/api/request-stats`、`/api/user-pool/accounts`、SSO 的 `/api/users`、Login 的 `/api/tasks`）。 |
 | 公共推理接口 | 不变，见上文。 |
+
+## 图片支持
+
+### 上游限制
+
+Copilot 网关在模型路由之前按端点限制请求体大小，与模型无关；内联 base64 会让图片体积膨胀约 4/3：
+
+| 端点 | 请求体上限 | 内联时单图约 | 上传为 URL 后单图上限 | 典型模型 |
+| --- | --- | --- | --- | --- |
+| `/chat/completions` | 5 MiB | 3.75 MiB | 约 15 MiB（base64 20M） | Gemini（只能走该端点）、GPT-4.x |
+| `/responses` | 32 MiB | 24 MiB | 约 15 MiB（base64 20M） | GPT-5 及以上、codex |
+| `/v1/messages` | 32 MiB | 7.5 MiB | 3,750,000 字节（约 3.6 MiB） | Claude |
+
+先把图片上传为 Copilot 附件、请求里只带 URL 时，github copilot api 网关逐张取回附件，只限制单图，且限制单个请求的图片数量为10张。
+
+### 当前实现
+
+- Proxy 转发前用该账号自己的 OAuth token（用户池模式下是租约分配的池成员）把内联 base64 图片上传到 Copilot 附件 API，再在原请求格式内替换为 URL。上传地址按账号所属企业的 GitHub 地址推导：github.com 企业为 `uploads.github.com`，GHE.com 企业为 `uploads.<subdomain>.ghe.com`；多企业部署中每个企业各自上传到自己的地址。
+- 按端点改写，覆盖该端点上的所有模型：chat 的 `image_url`（补上 `media_type`）、responses 的 `input_image`、messages 的 `image` block（含 `tool_result` 中的图片）。请求含图片时发送 `Copilot-Vision-Request: true`。
+- 超过 URL 单图上限的图片保持内联，所以 `/v1/messages` 上 3.6–7.5 MiB 的图片仍以内联方式发送。Proxy 不压缩、不缩放图片，超过上表上限的图片仍会被上游拒绝。
+- 同一张图按账号缓存 1 小时，只上传一次；上传失败自动回退为内联发送，不影响请求。
+- 客户端仍以 base64 发图给 Proxy：入站上限为 `PROXY_MAX_REQUEST_BODY_MB`（默认 64 MiB），上传策略为 `PROXY_IMAGE_UPLOAD_MODE`（默认 `always`，可选 `auto` / `off`）。自行上传图片的客户端可使用透传接口 `POST /copilot/chat/attachments`（仅 direct 模式；启用用户池时返回 404 `attachment_upload_not_supported_with_user_pool`，池调用方以内联方式发图，由 Proxy 用池成员上传）。
+
+已实测：Gemini 单图 15 MiB、GPT 在 `/responses` 一次发送 3 × 10 MiB、Claude 在 `/v1/messages` 和 `/chat/completions` 上均正常。详细说明见 [Proxy 图片上传](./src/proxy/README.md#图片上传)。
 
 ## 本地开发
 

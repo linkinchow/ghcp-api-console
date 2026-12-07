@@ -140,6 +140,9 @@ export const routeUserPool: RequestHandler = async (req, res, next) => {
     if (!current) return next();
     assertUserPoolOwner();
     const path = req.path.toLowerCase().replace(/\/+$/, '') || '/';
+    // A caller-uploaded attachment would be owned by whichever member uploaded it, and callers are not
+    // members: with the pool, images are sent inline and the Proxy uploads them with the leased member.
+    if (path === '/copilot/chat/attachments') throw new UserPoolError(404, 'attachment_upload_not_supported_with_user_pool');
     const supported = ['GET', 'HEAD'].includes(req.method) && path === '/v1/models'
       || req.method === 'POST' && ['/v1/messages', '/chat/completions', '/responses', '/v1/messages/count_tokens'].includes(path);
     if (!supported) return next();

@@ -37,12 +37,15 @@ const originalFetch = globalThis.fetch;
 globalThis.fetch = async (input, init) => {
   const url = new URL(String(input));
   if (url.hostname === '127.0.0.1') return originalFetch(input, init);
-  const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : undefined;
+  const body = init?.body && typeof init.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined;
   calls.push({ call: `${init?.method ?? 'GET'} ${url.origin}${url.pathname}`, body });
   return reply(url, body);
 };
 
 function reply(url: URL, body?: Record<string, unknown>): Response {
+  if (url.pathname === '/copilot/chat/attachments') {
+    return Response.json({ url: `https://${url.hostname.replace(/^uploads\./, '')}/github-copilot/chat/attachments/${randomUUID()}` }, { status: 201 });
+  }
   if (url.pathname === '/models') return Response.json({ data: [{ id: MODEL, supported_endpoints: ENDPOINTS }] });
   if (url.pathname === '/v1/messages') {
     return Response.json({ id: 'msg', type: 'message', role: 'assistant', model: MODEL, content: [] });
@@ -187,4 +190,31 @@ test('manual reauthorization sends ssoType only while the enterprise profile lea
   }
   assert.equal(bodies[0]!.ssoType, 'custom', 'r4: the task chooses its provider');
   assert.equal(Object.hasOwn(bodies[1]!, 'ssoType'), false, 'Login applies the profile provider (azure)');
+});
+
+test('inline images upload to the upload host of each account enterprise', async () => {
+  for (const [enterpriseId, identity] of [[DEFAULT_ENTERPRISE_ID, 'octo-image'], [GHE, 'ghe-image']] as const) {
+    await repo.importCopilotOauthToken({
+      enterpriseId, identity, ssoUser: identity, ghLogin: identity, copilotOauthToken: `${identity}-token`,
+    });
+  }
+  const image = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: Buffer.from('89504e470d0a1a0a', 'hex').toString('base64') } };
+  calls.length = 0;
+  for (const identity of ['octo-image', 'ghe-image']) {
+    const response = await originalFetch(`${base}/v1/messages`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer direct-key', 'X-User-Identity': identity, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'claude-test-5-2', max_tokens: 8, messages: [{ role: 'user', content: [image] }] }),
+    });
+    assert.equal(response.status, 200, await response.text());
+  }
+  const uploads = calls.map(({ call }) => call).filter((call) => call.includes('/copilot/chat/attachments'));
+  assert.deepEqual(uploads, [
+    'POST https://uploads.github.com/copilot/chat/attachments',
+    'POST https://uploads.contoso.ghe.com/copilot/chat/attachments',
+  ]);
+  const sent = calls.filter(({ call }) => call.endsWith('/v1/messages')).map(({ body }) =>
+    ((body?.messages as Array<{ content: Array<{ source: { type: string; url?: string } }> }>)[0].content[0].source));
+  assert.deepEqual(sent.map((source) => source.type), ['url', 'url']);
+  assert.match(sent[1].url!, /^https:\/\/contoso\.ghe\.com\/github-copilot\/chat\/attachments\//);
 });

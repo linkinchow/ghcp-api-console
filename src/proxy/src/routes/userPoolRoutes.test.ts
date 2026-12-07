@@ -26,6 +26,7 @@ let store: UserPoolStore;
 let now: number;
 let members: string[];
 let upstreamCalls: Array<{ token: string; path: string; body: Record<string, unknown> }>;
+let uploadCalls: Array<{ token: string; url: URL }>;
 let respond: (path: string, body: Record<string, unknown>, signal?: AbortSignal | null) => Response | Promise<Response>;
 
 beforeEach(async () => {
@@ -57,9 +58,14 @@ beforeEach(async () => {
     store.update(row.identity, { state: 'ready', stage: 'ready', verified_at: now });
   }
   upstreamCalls = [];
+  uploadCalls = [];
   respond = (_path, body) => json({ id: 'test', model: 'claude-opus-5.2', content: [{ type: 'text', text: 'ok' }], stream: body.stream });
   globalThis.fetch = async (input, init) => {
     const url = new URL(String(input));
+    if (url.hostname === 'uploads.github.com') {
+      uploadCalls.push({ token: new Headers(init?.headers).get('authorization') ?? '', url });
+      return json({ url: `https://github.com/github-copilot/chat/attachments/${randomUUID()}` }, 201);
+    }
     if (url.pathname === '/models') {
       return json({ data: [{ id: 'claude-opus-5.2', capabilities: { endpoints: ['/v1/messages', '/chat/completions', '/responses'] } }] });
     }
@@ -466,4 +472,38 @@ test('model listing and token counting never renew a successful generation lease
   await settled();
   assert.equal(store.leases(DEFAULT_ENTERPRISE_ID)[0].expires_at, lease.expires_at);
   assert.equal(store.leases(DEFAULT_ENTERPRISE_ID)[0].last_success_at, lease.last_success_at);
+});
+
+const PNG_DATA_URL = `data:image/png;base64,${Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').toString('base64')}`;
+
+test('inline images are uploaded with the leased member token to its enterprise upload host', async () => {
+  const response = await request(callers[0], '/chat/completions', {
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'what is this' }, { type: 'image_url', image_url: { url: PNG_DATA_URL } }] }],
+  });
+  assert.equal(response.status, 200, await response.clone().text());
+  await response.arrayBuffer();
+  assert.equal(uploadCalls.length, 1);
+  const upstream = upstreamCalls.find((call) => call.path === '/chat/completions');
+  assert.ok(upstream);
+  // The same member credential uploads and infers; the caller hash never reaches GitHub.
+  assert.equal(uploadCalls[0].token, upstream.token);
+  assert.match(uploadCalls[0].token, /^Bearer test-token-[01]$/);
+  assert.equal(uploadCalls[0].url.pathname, '/copilot/chat/attachments');
+  const parts = (upstream.body.messages as Array<{ content: Array<Record<string, unknown>> }>)[0].content;
+  const image = parts.find((part) => part.type === 'image_url') as { image_url: { url: string } };
+  assert.match(image.image_url.url, /^https:\/\/github\.com\/github-copilot\/chat\/attachments\//);
+  await waitForHoldsToDrain();
+});
+
+test('the attachment passthrough is refused with the user pool, before any lease or upload', async () => {
+  const response = await originalFetch(`${baseUrl}/copilot/chat/attachments?content_type=image/png`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${config.apiKey}`, 'X-User-Identity': callers[0], 'Content-Type': 'application/octet-stream' },
+    body: Buffer.from('89504e47', 'hex'),
+  });
+  assert.equal(response.status, 404);
+  const body = await response.json() as { error: { code: string } };
+  assert.equal(body.error.code, 'attachment_upload_not_supported_with_user_pool');
+  assert.equal(uploadCalls.length, 0);
+  assert.ok(members.every((identity) => !store.hasHolds(identity)));
 });

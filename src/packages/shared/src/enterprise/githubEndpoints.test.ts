@@ -4,6 +4,7 @@ import { join, relative, sep } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  defaultApiBaseUrls,
   deviceFlowEndpoints,
   githubEndpoints,
   isGheComSignInPage,
@@ -192,3 +193,10 @@ function sourceFiles(dir: string): string[] {
     return entry.name.endsWith('.ts') ? [path] : [];
   });
 }
+
+test('derives the Copilot attachment upload host per deployment', () => {
+  assert.equal(defaultApiBaseUrls({ baseUrl: GITHUB_WEB, isGheCom: false }).uploads, 'https://uploads.github.com');
+  assert.equal(defaultApiBaseUrls({ baseUrl: 'https://contoso.ghe.com', isGheCom: true }).uploads, 'https://uploads.contoso.ghe.com');
+  // Mock GHE.com hosts keep the web origin's scheme and port, like the API hosts.
+  assert.equal(defaultApiBaseUrls({ baseUrl: 'http://fixture.ghe.com:8002', isGheCom: true }).uploads, 'http://uploads.fixture.ghe.com:8002');
+});

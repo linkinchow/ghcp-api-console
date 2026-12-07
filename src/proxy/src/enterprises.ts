@@ -1,5 +1,6 @@
 import {
   DEFAULT_ENTERPRISE_ID,
+  defaultApiBaseUrls,
   loadRegistry,
   readSecret,
   type EnterpriseId,
@@ -16,6 +17,8 @@ export interface ProxyEndpoints {
   readonly apiBaseUrl: string;
   /** Copilot API: inference, model catalogs and pool warmup. */
   readonly copilotApiBaseUrl: string;
+  /** Copilot chat attachment upload endpoint, derived from the enterprise's GitHub host (no query string). */
+  readonly attachmentUploadUrl: string;
   /** EMU login suffix stripped from new direct identities; always empty on GHE.com. */
   readonly shortcode: string;
 }
@@ -97,6 +100,7 @@ function buildEnterprise(profile: EnterpriseProfile): ProxyEnterprise {
     isGheCom: github.isGheCom,
     apiBaseUrl: github.apiBaseUrl,
     copilotApiBaseUrl: github.copilotApiBaseUrl,
+    attachmentUploadUrl: `${defaultApiBaseUrls(github).uploads}/copilot/chat/attachments`,
     shortcode: github.isGheCom ? '' : github.shortcode ?? '',
   });
   return Object.freeze({ id: profile.id, profile, endpoints });

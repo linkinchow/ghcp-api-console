@@ -31,6 +31,9 @@ export interface ProxyConfig {
   errorDiagnosticsMaxFiles: number;
   errorDiagnosticsShared: boolean;
   errorDiagnosticsInstanceId: string;
+  imageUploadMode: 'always' | 'auto' | 'off';
+  /** Inbound JSON body limit, also the cap for raw request bytes kept for diagnostics. */
+  maxRequestBodyBytes: number;
   opencodeUserAgent: string;
   githubApiVersion: string;
 }
@@ -64,6 +67,8 @@ export const config: ProxyConfig = {
   errorDiagnosticsInstanceId: readOptionalString(process.env.PROXY_INSTANCE_ID)
     ?? readOptionalString(process.env.HOSTNAME)
     ?? 'proxy',
+  imageUploadMode: readImageUploadMode(process.env.PROXY_IMAGE_UPLOAD_MODE),
+  maxRequestBodyBytes: readPositiveInteger(process.env.PROXY_MAX_REQUEST_BODY_MB, 64) * 1024 * 1024,
   opencodeUserAgent: readOptionalString(process.env.OPENCODE_USER_AGENT)
     ?? `opencode/${readOptionalString(process.env.OPENCODE_VERSION) ?? '1.0.0'}`,
   githubApiVersion: readOptionalString(process.env.GITHUB_API_VERSION) ?? '2026-06-01',
@@ -120,6 +125,12 @@ function readEnterpriseId(value: string | undefined): EnterpriseId {
   } catch {
     throw new Error(`Invalid DIRECT_MODE_ENTERPRISE_ID "${value}".`);
   }
+}
+
+function readImageUploadMode(value: string | undefined): ProxyConfig['imageUploadMode'] {
+  const normalized = value?.trim().toLowerCase() || 'always';
+  if (normalized === 'always' || normalized === 'auto' || normalized === 'off') return normalized;
+  throw new Error(`Invalid PROXY_IMAGE_UPLOAD_MODE "${value}". Expected "always", "auto", or "off".`);
 }
 
 function readOptionalString(value: string | undefined): string | undefined {

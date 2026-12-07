@@ -69,6 +69,7 @@ class CopilotAuthManager {
       accessToken: account.copilotOauthToken,
       api: enterprise.endpoints.copilotApiBaseUrl,
       enterpriseId: enterprise.id,
+      attachmentUploadUrl: enterprise.endpoints.attachmentUploadUrl,
     };
   }
 
