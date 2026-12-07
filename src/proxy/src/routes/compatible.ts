@@ -57,6 +57,7 @@ import {
   type SafeguardsRequestContext,
 } from './safeguards.js';
 import { SafeguardsSseRelay } from './safeguardsStream.js';
+import { inBandErrorOfJson, inBandErrorOfSseEvent } from './inBandError.js';
 import {
   poolRequest,
   rememberAccountEnterprise,
@@ -600,13 +601,17 @@ export async function pipeAndRecord(
     const failureReason = upstream.ok ? undefined
       : await recordHttpFailureSummary(diagnostics, upstreamRequest, upstream, body.capture);
     const text = body.buffer.toString('utf8');
+    const inBandError = upstream.ok ? inBandErrorOfJson(text) : undefined;
+    const inBandReason = inBandError
+      ? await recordInBandFailure(diagnostics, upstreamRequest, upstream, body.capture, inBandError)
+      : undefined;
     if (options.claudeCodeOptimized && shouldTranslateWebSearchError(upstream.status, text, options.requestBody)) {
       sendAnthropicError(res, 400, 'not_supported', webSearchUnsupportedMessage(options.requestBody));
       await recordRequestStat({ ...stat, success: false, failureReason });
       return;
     }
     context?.controller.signal.throwIfAborted();
-    const success = upstream.ok && (!context || isSuccessfulJson(text));
+    const success = upstream.ok && !inBandError && (!context || isSuccessfulJson(text));
     let outbound = canonicalizeJsonResponse(body.buffer, options.canonicalModel);
     if (success && options.safeguards) {
       // Runs while the lease is held: the pool deadline and heartbeat still cover the classifier call.
@@ -622,7 +627,7 @@ export async function pipeAndRecord(
     await recordRequestStat({
       ...stat,
       success,
-      failureReason: success ? undefined : upstream.ok ? 'invalid_upstream_body' : failureReason,
+      failureReason: success ? undefined : inBandReason ?? (upstream.ok ? 'invalid_upstream_body' : failureReason),
       ...usageStatFields(usage),
     });
     return;
@@ -683,10 +688,14 @@ export async function pipeAndRecord(
     flushSseRemainder(sseBuffer, res, usage, options.canonicalModel, false);
   }
   const capturedBody = capture.result(true);
-  const failureReason = upstream.ok ? undefined
-    : await recordHttpFailureSummary(diagnostics, upstreamRequest, upstream, capturedBody);
+  // HTTP 200 streams can still end in an error (e.g. a Gemini choice with finish_reason "error"); the events were
+  // relayed unchanged above, but the request is recorded as failed with a diagnostic.
+  const inBandError = upstream.ok ? inBandStreamErrors.get(usage) : undefined;
+  const failureReason = !upstream.ok
+    ? await recordHttpFailureSummary(diagnostics, upstreamRequest, upstream, capturedBody)
+    : inBandError ? await recordInBandFailure(diagnostics, upstreamRequest, upstream, capturedBody, inBandError) : undefined;
   context?.controller.signal.throwIfAborted();
-  const success = upstream.ok && (!completion || completion.finish());
+  const success = upstream.ok && !inBandError && (!completion || completion.finish());
   if (context) {
     res.locals.poolSuccess = success;
     context.upstreamComplete = true;
@@ -695,9 +704,21 @@ export async function pipeAndRecord(
   await recordRequestStat({
     ...stat,
     success,
-    failureReason: success ? undefined : upstream.ok ? 'incomplete_or_failed_stream' : failureReason,
+    failureReason: success ? undefined : failureReason ?? 'incomplete_or_failed_stream',
     ...usageStatFields(usage),
   });
+}
+
+async function recordInBandFailure(
+  diagnostics: ErrorDiagnosticContext,
+  request: PreparedCopilotRequest,
+  response: globalThis.Response,
+  body: CapturedResponseBody,
+  reason: string,
+): Promise<string> {
+  const diagnosticId = await recordStreamFailure(diagnostics, request, response, body,
+    new Error(`Upstream reported an error inside an HTTP ${response.status} response: ${reason}`));
+  return `Upstream in-band error (${diagnosticId}): ${reason}`;
 }
 
 async function recordHttpFailureSummary(
@@ -1040,8 +1061,15 @@ function nextSseEventBoundary(buffer: string): { eventEnd: number; nextEventStar
   return { eventEnd: lf, nextEventStart: lf + 2 };
 }
 
+/** First in-band error seen in a response stream, keyed by that response's usage accumulator. */
+const inBandStreamErrors = new WeakMap<UsageStats, string>();
+
 function collectSseEventUsage(eventText: string, usage: UsageStats): void {
   const data = sseData(eventText);
+  if (!inBandStreamErrors.has(usage)) {
+    const inBandError = inBandErrorOfSseEvent(sseEventName(eventText), data);
+    if (inBandError) inBandStreamErrors.set(usage, inBandError);
+  }
   if (!data || data === '[DONE]') return;
   try {
     collectUsageFromValue(JSON.parse(data) as unknown, usage);

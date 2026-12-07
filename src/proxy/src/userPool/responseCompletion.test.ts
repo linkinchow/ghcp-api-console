@@ -36,3 +36,8 @@ test('chat streams require DONE and do not hide earlier errors', () => {
   assert.equal(stream('/chat/completions', 'data: {"error":"failed"}\n\ndata: [DONE]\n\n'), false);
   assert.equal(stream('/chat/completions', 'data: not-json\n\ndata: [DONE]\n\n'), false);
 });
+
+test('Chat Completions streams with a finish_reason "error" choice are not pool successes', () => {
+  assert.equal(stream('/chat/completions', 'data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'), true);
+  assert.equal(stream('/chat/completions', 'data: {"choices":[{"delta":{},"finish_reason":"error"}]}\n\ndata: [DONE]\n\n'), false);
+});

@@ -60,6 +60,8 @@ export class StreamCompletion {
       }
       const type = value.type ?? name;
       if (value.error || ['error', 'response.failed', 'response.incomplete', 'response.cancelled'].includes(String(type))) this.failed = true;
+      // Chat Completions streams can end a choice with finish_reason "error" inside an HTTP 200 response.
+      if (Array.isArray(value.choices) && value.choices.some((choice) => (choice as Record<string, unknown> | null)?.finish_reason === 'error')) this.failed = true;
       if (this.path === '/v1/messages' && type === 'message_stop') this.terminal = true;
       if (this.path === '/responses' && type === 'response.completed') {
         const response = value.response as Record<string, unknown> | undefined;

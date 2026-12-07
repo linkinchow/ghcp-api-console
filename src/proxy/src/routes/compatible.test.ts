@@ -619,6 +619,44 @@ test('non-optimized /v1/messages strips safeguards with the dangerous-tool-use b
   }
 });
 
+const SSE_HEADERS = { 'Content-Type': 'text/event-stream' };
+
+test('relays an in-band finish_reason "error" unchanged but records the request as failed', async (t) => {
+  const { listRequestStats } = await import('../db/requestStatsRepo.js');
+  const { DEFAULT_ENTERPRISE_ID } = await import('@ghcp/shared');
+  const sse = 'data: {"choices":[{"index":0,"delta":{"content":"partial"}}]}\n\n'
+    + 'data: {"choices":[{"index":0,"delta":{},"finish_reason":"error"}],"usage":{"prompt_tokens":10,"completion_tokens":3}}\n\n'
+    + 'data: [DONE]\n\n';
+  await withHarness(t, { upstream: () => new Response(sse, { status: 200, headers: SSE_HEADERS }) }, async (harness) => {
+    const response = await harness.postJson('/chat/completions', { model: 'gemini-4-neon', stream: true, messages: [{ role: 'user', content: 'hi' }] });
+    assert.equal(response.status, 200);
+    const text = await response.text();
+    assert.match(text, /"finish_reason":"error"/);
+    assert.match(text, /\[DONE\]/);
+    const [stat] = await listRequestStats(DEFAULT_ENTERPRISE_ID, harness.identity);
+    assert.equal(stat?.success, false);
+    assert.match(String(stat?.failureReason), /^Upstream in-band error \(.+\): finish_reason "error"/);
+    assert.equal(stat?.outputTokens, 3);
+  });
+});
+
+test('records a buffered JSON finish_reason "error" response as failed and successful streams as successes', async (t) => {
+  const { listRequestStats } = await import('../db/requestStatsRepo.js');
+  const { DEFAULT_ENTERPRISE_ID } = await import('@ghcp/shared');
+  const ok = 'data: {"choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n';
+  await withHarness(t, {
+    upstream: (_call, count) => count === 1
+      ? Response.json({ id: 'x', choices: [{ index: 0, finish_reason: 'error', message: { role: 'assistant', content: '' } }] })
+      : new Response(ok, { status: 200, headers: SSE_HEADERS }),
+  }, async (harness) => {
+    assert.equal((await harness.postJson('/chat/completions', { model: 'gemini-4-neon', messages: [{ role: 'user', content: 'hi' }] })).status, 200);
+    assert.equal((await harness.postJson('/chat/completions', { model: 'gemini-4-neon', stream: true, messages: [{ role: 'user', content: 'hi' }] })).status, 200);
+    const stats = await listRequestStats(DEFAULT_ENTERPRISE_ID, harness.identity);
+    assert.deepEqual(stats.map((stat) => stat.success).sort(), [false, true]);
+    assert.match(String(stats.find((stat) => !stat.success)?.failureReason), /finish_reason "error"/);
+  });
+});
+
 async function withHarness(
   t: TestContext,
   stubs: { upload?: StubResponder; upstream?: StubResponder; models?: StubResponder },
