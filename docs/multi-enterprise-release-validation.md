@@ -1,6 +1,49 @@
 # 多企业版发布验证记录
 
-本文记录多企业版（multi-enterprise / multi-slug SSO）候选镜像的发布前验证结果。设计见 [multi-enterprise-design.md](multi-enterprise-design.md)，升级步骤见 [multi-enterprise-upgrade-guide.md](multi-enterprise-upgrade-guide.md)。r5（`multi-09eaf07-amd64-r5`，只更新 Proxy 和 Console）的记录在最前；r4（`multi-ea1a29e-amd64-r4`）它修复了非流式推理被限制在约 300 秒的问题；r3（`multi-f43f27e-amd64-r3`）受该问题和 qs 的 CVE-2026-110816 影响；r2（`multi-4922a4a-amd64-r2`）受 CVE-2026-111181 影响，已被 r3 取代；此前发布的 r1（`multi-41ecffc-amd64-r1`）记录保留在后半部分。
+本文记录多企业版（multi-enterprise / multi-slug SSO）候选镜像的发布前验证结果。设计见 [multi-enterprise-design.md](multi-enterprise-design.md)，升级步骤见 [multi-enterprise-upgrade-guide.md](multi-enterprise-upgrade-guide.md)。r5.1（`multi-ac733a2-amd64-r5.1`，只更新 Proxy）的记录在最前，其后是 r5（`multi-09eaf07-amd64-r5`，只更新 Proxy 和 Console）；r4（`multi-ea1a29e-amd64-r4`）它修复了非流式推理被限制在约 300 秒的问题；r3（`multi-f43f27e-amd64-r3`）受该问题和 qs 的 CVE-2026-110816 影响；r2（`multi-4922a4a-amd64-r2`）受 CVE-2026-111181 影响，已被 r3 取代；此前发布的 r1（`multi-41ecffc-amd64-r1`）记录保留在后半部分。
+
+## r5.1：multi-ac733a2-amd64-r5.1（已发布，只更新 Proxy）
+
+源码：`hotfix/r5.1-url-image-limit` 的 `ac733a2`（基于 r5 的 `7c26181`）。Console、SSO、Login 沿用 r5 的镜像。
+
+### 0. 与 r5 相比的变更
+
+| 问题 | 修复 |
+| --- | --- |
+| Copilot `/v1/messages` 每个请求最多接受 20 个 URL 图片，第 21 个起返回 400 `too many URL images in request (max 20)`；`/chat/completions`、`/responses` 实测 30 个也接受。`PROXY_IMAGE_UPLOAD_MODE=always` 会把所有可上传的图片都转成 URL，截图多的 Claude Code 会话（21 张以上）因此每次都失败 | `/v1/messages` 的 URL 图片数（含客户端自带的 URL，重复图片按出现次数计）保持在 20 以内，优先把大图转成 URL，其余保留内联；日志 `url-image-limit` 记录被限额的张数 |
+| 带附件 URL 的请求被上游以 400 / 404 / 422 拒绝时，之前只清除缓存，错误直接返回客户端 | 清除这些附件缓存后，如果内联请求体不超过网关上限，自动改用内联图片重试一次（日志 `inline-retry`）；超过上限时照常透传原错误 |
+
+### 1. 镜像
+
+用 `deploy/images/Dockerfile.release`（`RELEASE_LINE=multi`，Node 22）从 `git archive ac733a2` 构建：本地镜像 `ghcp-proxy:multi-ac733a2-amd64-r5.1`，镜像 ID `sha256:d90533c2749ef1b03b0a07a11a24a3ca76ddc53fcabbb1012c4c8c98f751c153`。与 r5 镜像相比，只有 `dist/copilot/imageAttachments.js`、`dist/routes/compatible.js`、`dist/routes/imageContent.js` 三个文件不同。
+
+### 2. 单元与集成测试（提交 `ac733a2`）
+
+- 类型检查通过。
+- Proxy：新增和改写的测试 `imageAttachments` 14/14、`compatible` 20/20 通过。整套 1109 个中 5 个失败：4 个是 r5 已记录的 Windows + Node 26 环境问题，另 1 个是错误诊断存储的计时用例（单独重跑 3/3 通过）。
+
+### 3. Azure 测试环境（mock 上游）
+
+mock 前加一个测试用转发层，模拟 Copilot 的附件上传接口和 `/v1/messages` 20 个 URL 图片上限，并可让上游拒绝所有附件 URL。15/15 通过：
+
+- `/v1/messages` 带 22 张图：上传 20 张，上游收到 20 个 URL + 2 张内联，200；再次发送命中缓存，不重新上传。
+- 客户端自带 3 个 URL：只再转 17 张；同一图片重复 15 次加 10 张不同图片：URL 共 20 个。
+- `/chat/completions` 带 25 张图：全部转为 URL，200。
+- 上游拒绝附件 URL：非流式和流式请求各重试一次内联，客户端得到 200；之后同样的图片重新上传。
+- 内联请求体超过 `/chat/completions` 5 MB 上限：不重试，400 透传并记为失败。
+
+未验证：真实 Copilot（上线后用专用测试调用方验证）。
+
+### 4. 发布
+
+已发布到 Docker Hub（2026-12-10）：
+
+| 组件 | 按 digest 引用 |
+| --- | --- |
+| Proxy | `docker.io/linkinchow/ghcp-proxy@sha256:a22987c38cf6f466de505355646d0a3fd35d07c1d449bc4a8aae8152d34eacd8` |
+| SSO（沿用 r4） | `docker.io/linkinchow/ghcp-sso@sha256:12d60ca0b55e593bb5163d044b906640f033b9a2e767568dea7fb30ac8a35919` |
+| Login（沿用 r4） | `docker.io/linkinchow/ghcp-login@sha256:4481f51701fc23c8f78b1bbe4e4c6eb41b0fe9fc6b4d5e8ae897f9add1263bec` |
+| Console（沿用 r5） | `docker.io/linkinchow/ghcp-console@sha256:a7ec6f2df18d22680c5ec21e4e0f062f66cf04b8e1d44360cfbb00ebb57551de` |
 
 ## r5：multi-09eaf07-amd64-r5（已发布，只更新 Proxy 和 Console）
 

@@ -15,7 +15,7 @@ const root = path.resolve(directory, '../..');
 const env = { ...process.env, KUBECONFIG: path.join(os.tmpdir(), `ghcp-no-kubeconfig-${randomUUID()}`) };
 
 const DIGESTS = {
-  proxy: 'docker.io/linkinchow/ghcp-proxy@sha256:eb1c7f23aede511f6d147edeeadc0c65228cac0992f95e8abe2b6819e0605dc6',
+  proxy: 'docker.io/linkinchow/ghcp-proxy@sha256:a22987c38cf6f466de505355646d0a3fd35d07c1d449bc4a8aae8152d34eacd8',
   sso: 'docker.io/linkinchow/ghcp-sso@sha256:12d60ca0b55e593bb5163d044b906640f033b9a2e767568dea7fb30ac8a35919',
   login: 'docker.io/linkinchow/ghcp-login@sha256:4481f51701fc23c8f78b1bbe4e4c6eb41b0fe9fc6b4d5e8ae897f9add1263bec',
   console: 'docker.io/linkinchow/ghcp-console@sha256:a7ec6f2df18d22680c5ec21e4e0f062f66cf04b8e1d44360cfbb00ebb57551de',
