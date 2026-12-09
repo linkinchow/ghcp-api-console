@@ -228,6 +228,61 @@ test('keeps /v1/messages images above 5 MB of base64 inline, even when chat alre
   });
 });
 
+test('turns at most 20 /v1/messages images into URLs, preferring the largest, and keeps the rest inline', async () => {
+  await withUploads('always', created, async (calls) => {
+    // 25 distinct images; image i decodes to i + 1 bytes, so the five smallest (1..5 bytes) stay inline.
+    const images = Array.from({ length: 25 }, (_, index) => base64('x'.repeat(index + 1)));
+    const result = await prepareImageAttachments(copilotContext(), '/v1/messages', messagesBody(...images));
+
+    assert.equal(calls.length, 20);
+    assert.ok(calls.every((call) => call.data.byteLength > 5));
+    const sources = messageSources(result.body);
+    assert.equal(sources.filter((source) => source.type === 'url').length, 20);
+    assert.deepEqual(sources.slice(0, 5).map((source) => source.type), Array(5).fill('base64'));
+    assert.equal(result.attachmentKeys.length, 20);
+  });
+});
+
+test('the /v1/messages URL limit counts client URL images and every occurrence of a repeated image', async () => {
+  await withUploads('always', created, async (calls) => {
+    const clientUrls = Array.from({ length: 3 }, (_, index) => ({ type: 'image', source: { type: 'url', url: `https://example.com/${index}.png` } }));
+    const inline = Array.from({ length: 18 }, (_, index) => base64(`image-${String(index).padStart(2, '0')}`));
+    const body = messagesBody(...inline);
+    const content = (body.messages as Array<{ content: unknown[] }>)[0].content;
+    content.unshift(...clientUrls);
+    // The largest image appears twice, so it needs two of the 17 remaining URL slots.
+    const repeated = base64('the-largest-image-of-all');
+    content.push(...messagesBody(repeated, repeated).messages[0].content);
+
+    const result = await prepareImageAttachments(copilotContext(), '/v1/messages', body);
+
+    const sources = messageSources(result.body);
+    assert.equal(sources.filter((source) => source.type === 'url').length, 20);
+    assert.equal(calls.length, 16);
+    assert.ok(calls.some((call) => call.data.equals(Buffer.from('the-largest-image-of-all'))));
+    const [first, second] = sources.slice(-2);
+    assert.equal(first?.type, 'url');
+    assert.deepEqual(second, first);
+    // 3 client URLs + 2 occurrences of the repeated image + 15 of the 18 others; the 3 smallest stay inline.
+    assert.equal(sources.filter((source) => source.type === 'base64').length, 3);
+  });
+});
+
+test('other endpoints and cached URLs: chat stays unlimited, auto mode reuses at most 20 cached URLs on /v1/messages', async () => {
+  await withUploads('always', created, async (calls) => {
+    const copilot = copilotContext();
+    const images = Array.from({ length: 25 }, (_, index) => base64(`png-bytes-${String(index).padStart(2, '0')}`));
+    const chat = await prepareImageAttachments(copilot, '/chat/completions', chatBody(...images.map((image) => dataUrl(image))));
+    assert.equal(calls.length, 25);
+    assert.equal(chat.attachmentKeys.length, 25);
+
+    config.imageUploadMode = 'auto';
+    const messages = await prepareImageAttachments(copilot, '/v1/messages', messagesBody(...images));
+    assert.equal(calls.length, 25);
+    assert.equal(messageSources(messages.body).filter((source) => source.type === 'url').length, 20);
+  });
+});
+
 test('sanitizes attachment names like VS Code', () => {
   assert.equal(sanitizeAttachmentName('my shot!.png'), 'myshot.png');
   assert.equal(sanitizeAttachmentName(''), 'image');
@@ -296,14 +351,14 @@ function responsesBody(data: string): Record<string, unknown> {
   return { model: 'gpt-5', input: [{ role: 'user', content: [{ type: 'input_image', image_url: dataUrl(data) }] }] };
 }
 
-function messagesBody(...images: string[]): Record<string, unknown> {
-  const content = images.map((data) => ({ type: 'image', source: { type: 'base64', media_type: 'image/png', data } }));
-  return { model: 'claude-sonnet-4.5', max_tokens: 64, messages: [{ role: 'user', content }] };
-}
-
 function chatImageUrls(body: Record<string, unknown>): unknown[] {
   const [message] = body.messages as Array<{ content: Array<{ type: string; image_url?: unknown }> }>;
   return message.content.filter((part) => part.type === 'image_url').map((part) => part.image_url);
+}
+
+function messagesBody(...images: string[]): { model: string; max_tokens: number; messages: Array<{ role: string; content: unknown[] }> } {
+  const content = images.map((data) => ({ type: 'image', source: { type: 'base64', media_type: 'image/png', data } }));
+  return { model: 'claude-sonnet-4.5', max_tokens: 64, messages: [{ role: 'user', content }] };
 }
 
 function messageSources(body: Record<string, unknown>): Array<Record<string, unknown>> {

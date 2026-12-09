@@ -279,6 +279,7 @@ Content-Type: application/octet-stream
 - 入站上限 `PROXY_MAX_REQUEST_BODY_MB`（默认 64 MiB）：客户端仍以内联 base64 把图片发给 Proxy，该值决定单个请求能携带多少、多大的图片。上传后上游 body 很小，Copilot 只限制单图（原图约 15 MiB）；原先固定的 20 MB 连一张接近上限的图片都放不下（15 MiB 原图 ≈ 20 MiB base64）。该上限只用于保护 Proxy 内存，单个请求的内存峰值约为 body 的 3 倍；超限返回 JSON 413。
 - 单图：解码后超过 15 MiB − 4 KiB 的图片不上传，保持内联；`/responses` 内联仍可携带约 24 MiB，chat 会被上游 413。上传文件名是确定性的短名 `img-<sha256 前 16 位 hex>.<ext>`，因为文件名等元数据也计入单图 20 MiB 额度。
 - `/v1/messages` 的单图上限更低：网关只解析 base64 不超过 5,000,000 字节（原图 ≤ 3,750,000 字节）的附件 URL，超过时返回纯文本 `413 Request Entity Too Large`（实测 3,750,000 字节通过、3,760,000 字节 413；同一张图走 `/chat/completions` 不受此限制）。而内联 base64 在 `/v1/messages` 上单图可到约 7.5 MiB，所以该端点只上传原图 ≤ 3,750,000 字节的图片，更大的保持内联；即使同一张图已在其他端点上传过，也不会复用其 URL。
+- `/v1/messages` 每个请求最多 20 个 URL 图片：超过时上游返回 `400 too many URL images in request (max 20)`（实测 20 张通过、21 张 400；客户端自带的 URL 图片也计入，同一张图出现几次就算几次）。Proxy 在这个额度内转换图片，额度先给最大的图片（最能缩小 body），其余保持内联；超出额度时写一行 INFO `url-image-limit` 日志。实测 `/chat/completions` 和 `/responses` 30 张 URL 图片都能通过，这两个端点不限制。
 - 透传上传接口：body 最大 20 MiB，超限返回 JSON 413。
 
 **缓存与多实例**：
@@ -286,7 +287,7 @@ Content-Type: application/octet-stream
 - 进程内缓存按账号（池模式下为池成员）隔离，用某个账号 token 上传的附件不会给其他账号复用。启用用户池时，透传接口 `POST /copilot/chat/attachments` 返回 404 `attachment_upload_not_supported_with_user_pool`：调用方不是池成员，由它上传的附件无法绑定到之后租约分配的成员。
 - key 为媒体类型 + base64 的 sha256；TTL 为上传后 1 小时，LRU 最多 5000 条；同一张图片的并发上传会合并为一次。
 - 缓存只在单个 Proxy 实例内。多实例时每个实例可能各上传同一张图片一次，确定性文件名保证结果一致。
-- 使用了附件 URL 的请求收到上游 400/404/422 时，会淘汰这些缓存条目，失效 URL 在下一次请求时自愈；Proxy 不自动重试。
+- 使用了附件 URL 的请求收到上游 400/404/422 时，会淘汰这些缓存条目，失效 URL 在下一次请求时自愈。同时 Proxy 用客户端原始的内联图片**自动重试一次**（只要内联 body 不超过端点上限；超过时直接返回上游错误），并写一行 WARN `inline-retry` 日志（含上游状态和前 200 字符）。附件服务短暂无法解析 URL 时，客户端因此不会看到失败；与图片无关的 400 会多一次上游往返，返回的是重试的结果。
 
 **失败回退**：
 

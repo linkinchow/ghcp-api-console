@@ -33,6 +33,7 @@ import {
   postChatAttachment,
   prepareImageAttachments,
   sanitizeAttachmentName,
+  withinRequestBodyLimit,
 } from '../copilot/imageAttachments.js';
 import {
   estimateInputTokens,
@@ -434,20 +435,41 @@ async function forwardAuthenticated(
   }
   diagnostics.model = resolved.canonicalId;
   // Inline images are uploaded with the leased (or direct) account's own token and replaced by attachment URLs.
-  const attachments = await prepareImageAttachments(copilot, path, { ...body, model: resolved.upstreamId });
-  const upstreamBody = attachments.body;
+  const inlineBody = { ...body, model: resolved.upstreamId };
+  const attachments = await prepareImageAttachments(copilot, path, inlineBody);
+  let upstreamBody = attachments.body;
   if (context && attachments.attachmentKeys.length > 0) {
     // Uploads can take a while; the lease must still be held before the inference starts.
     context.controller.signal.throwIfAborted();
     if (!await context.store.heartbeat(context.held)) throw new UserPoolError(503, 'member_unavailable');
   }
-  const request = prepareCopilotRequest(copilot, path, upstreamBody, options);
-  let response: globalThis.Response;
-  try {
-    response = await executePreparedCopilotRequest(request, context?.controller.signal);
-  } catch (err) {
-    await recordFetchFailure(diagnostics, request, err);
-    throw err;
+  const execute = async (forwardBody: Record<string, unknown>) => {
+    const prepared = prepareCopilotRequest(copilot, path, forwardBody, options);
+    try {
+      return { request: prepared, response: await executePreparedCopilotRequest(prepared, context?.controller.signal) };
+    } catch (err) {
+      await recordFetchFailure(diagnostics, prepared, err);
+      throw err;
+    }
+  };
+  let { request, response } = await execute(upstreamBody);
+  if (attachments.attachmentKeys.length > 0 && ATTACHMENT_REJECTION_STATUSES.has(response.status)) {
+    // Evicting lets later requests re-upload instead of reusing a URL Copilot may not resolve.
+    evictImageAttachments(identity, attachments.attachmentKeys);
+    // Copilot may fail to resolve attachment URLs (or reject them) although the same images inline are fine:
+    // retry once with the client's inline images, unless that body is over the gateway limit anyway.
+    if (withinRequestBodyLimit(path, inlineBody)) {
+      const rejection = await response.text().catch((err: unknown) => `(unreadable: ${String(err)})`);
+      attachmentLogger.warn('inline-retry', 'Copilot rejected a request with attachment URLs; retrying once with inline images', {
+        identity,
+        path,
+        status: response.status,
+        attachments: attachments.attachmentKeys.length,
+        response: rejection.slice(0, 200),
+      });
+      upstreamBody = inlineBody;
+      ({ request, response } = await execute(upstreamBody));
+    }
   }
   let tokenValid = false;
   if (response.status === 401) {
@@ -460,10 +482,6 @@ async function forwardAuthenticated(
     tokenValid = verdict === 'token_valid';
   } else if (response.status === 429 && context) {
     await context.store.cool(identity, retryAfterSeconds(response.headers.get('retry-after'), context.options.retryAfterSeconds), context.held);
-  }
-  if (attachments.attachmentKeys.length > 0 && ATTACHMENT_REJECTION_STATUSES.has(response.status)) {
-    // No automatic retry: evicting lets the next request re-upload instead of reusing a bad URL.
-    evictImageAttachments(identity, attachments.attachmentKeys);
   }
   return { copilot, response, request, body: upstreamBody, canonicalModel: resolved.canonicalId, tokenValid };
 }

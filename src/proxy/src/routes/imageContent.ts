@@ -16,6 +16,8 @@ interface ImageRules {
    */
   mapImageParts(body: Record<string, unknown>, mapPart: RecordMapper, uploadableOnly: boolean): Record<string, unknown>;
   inlineImage(part: Record<string, unknown>): InlineImage | undefined;
+  /** True when the part references its image by URL (not inline data). */
+  isUrlImage(part: Record<string, unknown>): boolean;
   urlPart(part: Record<string, unknown>, url: string, image: InlineImage): Record<string, unknown>;
 }
 
@@ -26,18 +28,21 @@ const IMAGE_MEDIA_TYPE = /^image\/[a-z0-9.+-]+$/i;
 const CHAT_RULES: ImageRules = {
   mapImageParts: mapChatImageParts,
   inlineImage: chatInlineImage,
+  isUrlImage: (part) => isHttpUrl(typeof part.image_url === 'string' ? part.image_url : recordField(part.image_url)?.url),
   urlPart: chatUrlPart,
 };
 
 const RESPONSES_RULES: ImageRules = {
   mapImageParts: mapResponsesImageParts,
   inlineImage: responsesInlineImage,
+  isUrlImage: (part) => isHttpUrl(part.image_url),
   urlPart: responsesUrlPart,
 };
 
 const MESSAGES_RULES: ImageRules = {
   mapImageParts: mapMessagesImageParts,
   inlineImage: messagesInlineImage,
+  isUrlImage: (block) => recordField(block.source)?.type === 'url',
   urlPart: messagesUrlPart,
 };
 
@@ -53,6 +58,21 @@ export function containsImageContent(path: CopilotApiPath, body: Record<string, 
     false,
   );
   return found;
+}
+
+/** Number of image parts that already reference their image by URL (anywhere in the body). */
+export function countUrlImages(path: CopilotApiPath, body: Record<string, unknown>): number {
+  const rules = imageRules(path);
+  let count = 0;
+  rules.mapImageParts(
+    body,
+    (part) => {
+      if (rules.isUrlImage(part)) count++;
+      return part;
+    },
+    false,
+  );
+  return count;
 }
 
 /** Uploadable inline base64 images in document order (duplicates included). */
@@ -208,6 +228,10 @@ function mapField(record: Record<string, unknown>, key: string, map: (value: unk
 
 function recordField(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+}
+
+function isHttpUrl(value: unknown): boolean {
+  return typeof value === 'string' && /^https?:\/\//i.test(value);
 }
 
 function stringField(value: unknown): string | undefined {

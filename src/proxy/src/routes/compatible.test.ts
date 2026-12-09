@@ -127,16 +127,48 @@ test('uploads a Claude Code tool result image once and reuses the cached URL', a
   });
 });
 
-test('evicts the attachment URLs of a request Copilot rejected so the next request uploads again', async (t) => {
+test('retries once with inline images when Copilot rejects attachment URLs, and evicts them for the next request', async (t) => {
   const upstream: StubResponder = (_call, count) => count === 1
-    ? Response.json({ error: { message: 'invalid image url' } }, { status: 400 })
+    ? Response.json({ error: { message: 'invalid request body', code: 'invalid_request_body' } }, { status: 400 })
     : Response.json({ id: 'chatcmpl-ok' });
   await withHarness(t, { upstream }, async (harness) => {
-    assert.equal((await harness.postJson('/chat/completions', chatBody())).status, 400);
     assert.equal((await harness.postJson('/chat/completions', chatBody())).status, 200);
+    assert.equal(harness.upstream.length, 2);
+    assert.equal(forwardedJson(harness.upstream[0]).messages[0].content[1].image_url.url, attachmentUrl(PNG));
+    assert.deepEqual(forwardedJson(harness.upstream[1]).messages[0].content[1], CHAT_IMAGE_PART);
+    assert.equal(harness.upstream[1]?.headers.get('copilot-vision-request'), 'true');
 
+    assert.equal((await harness.postJson('/chat/completions', chatBody())).status, 200);
     assert.equal(harness.uploads.length, 2);
-    assert.equal(forwardedJson(harness.upstream[1]).messages[0].content[1].image_url.url, attachmentUrl(PNG));
+    assert.equal(forwardedJson(harness.upstream[2]).messages[0].content[1].image_url.url, attachmentUrl(PNG));
+  });
+});
+
+test('passes the rejection through without an inline retry when the inline body is over the gateway limit', async (t) => {
+  const upstream: StubResponder = () => Response.json({ error: { message: 'invalid request body' } }, { status: 400 });
+  // About 5.6 MB inline: over the 5 MiB /chat/completions limit, so the URL request was the only one that could pass.
+  const large = { type: 'image_url', image_url: { url: dataUrl('image/png', Buffer.alloc(4_200_000, 7)) } };
+  await withHarness(t, { upstream }, async (harness) => {
+    const body = { model: 'gemini-4-neon', messages: [{ role: 'user', content: [{ type: 'text', text: 'Describe.' }, large] }] };
+    assert.equal((await harness.postJson('/chat/completions', body)).status, 400);
+    assert.equal(harness.upstream.length, 1);
+    assert.equal(harness.uploads.length, 1);
+  });
+});
+
+test('keeps /v1/messages requests within 20 URL images: the rest of the images stay inline', async (t) => {
+  await withHarness(t, {}, async (harness) => {
+    const images = Array.from({ length: 22 }, (_, index) => ({
+      type: 'image',
+      source: { type: 'base64', media_type: 'image/png', data: Buffer.concat([PNG, Buffer.from([index])]).toString('base64') },
+    }));
+    const body = { model: 'claude-sonnet-4.6', max_tokens: 64, messages: [{ role: 'user', content: [{ type: 'text', text: 'Count.' }, ...images] }] };
+    assert.equal((await harness.postJson('/v1/messages', body, true)).status, 200);
+
+    assert.equal(harness.uploads.length, 20);
+    const sources = forwardedJson(harness.upstream[0]).messages[0].content.slice(1).map((block: { source: { type: string } }) => block.source.type);
+    assert.equal(sources.filter((type: string) => type === 'url').length, 20);
+    assert.equal(sources.filter((type: string) => type === 'base64').length, 2);
   });
 });
 

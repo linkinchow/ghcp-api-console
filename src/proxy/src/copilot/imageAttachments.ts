@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { config } from '../config.js';
 import { Logger } from '../logger.js';
-import { collectInlineImages, replaceInlineImages, type InlineImage } from '../routes/imageContent.js';
+import { collectInlineImages, countUrlImages, replaceInlineImages, type InlineImage } from '../routes/imageContent.js';
 import type { CopilotAuthContext } from './copilotAuth.js';
 import type { CopilotApiPath } from './copilotClient.js';
 
@@ -63,6 +63,10 @@ interface PrepareContext {
   /** Cache key of every inline image occurrence, in collectInlineImages order. */
   keys: string[];
   unique: UniqueImage[];
+  /** Unique images that may become attachment URLs: within the per-image size and the per-request URL limits. */
+  eligible: UniqueImage[];
+  /** Unique images kept inline only because of the per-request URL image limit. */
+  limited: number;
 }
 
 interface PrepareCounts {
@@ -77,6 +81,11 @@ const MAX_UPLOAD_IMAGE_BYTES = 15 * 1024 * 1024 - 4 * 1024;
  * bytes pass, 3,760,000 get a plain 413), while inline base64 images there may be about twice as large.
  */
 const MAX_MESSAGES_UPLOAD_IMAGE_BYTES = 3_750_000;
+/**
+ * URL images Copilot accepts per request. /v1/messages answers 400 "too many URL images in request (max 20)" for 21
+ * (measured; client-sent URL images count too). /chat/completions and /responses accepted 30, so they stay unlimited.
+ */
+const MAX_URL_IMAGES_PER_REQUEST: Partial<Record<CopilotApiPath, number>> = { '/v1/messages': 20 };
 /** Copilot gateway request body limits, enforced before model routing. */
 const CHAT_COMPLETIONS_BODY_LIMIT_BYTES = 5 * 1024 * 1024;
 const RESPONSES_MESSAGES_BODY_LIMIT_BYTES = 32 * 1024 * 1024;
@@ -110,7 +119,9 @@ export async function prepareImageAttachments(
     const images = collectInlineImages(path, body);
     if (images.length === 0) return { body, attachmentKeys: [] };
     const keys = images.map(attachmentKey);
-    return await attachImages({ copilot, path, body, keys, unique: uniqueImages(images, keys) }, mode);
+    const unique = uniqueImages(images, keys);
+    const { eligible, limited } = selectEligibleImages(path, body, keys, unique);
+    return await attachImages({ copilot, path, body, keys, unique, eligible, limited }, mode);
   } catch (err) {
     logger.error('prepare-failed', 'Preparing Copilot image attachments failed; sending images inline', {
       identity: copilot.identity,
@@ -166,13 +177,39 @@ async function attachImages(ctx: PrepareContext, mode: 'always' | 'auto'): Promi
   return finish(ctx, rewriteBody(ctx, urls), urls, { uploaded, cacheHits: cacheHits + awaited });
 }
 
+/**
+ * Images that may become URLs. The size check runs before the cache lookup, so a URL uploaded for a more permissive
+ * path is never reused here. Under a per-request URL limit, the largest images win (they shrink the body most); every
+ * occurrence of an image counts, and so do URL images the client already sent.
+ */
+function selectEligibleImages(
+  path: CopilotApiPath,
+  body: Record<string, unknown>,
+  keys: readonly string[],
+  unique: readonly UniqueImage[],
+): { eligible: UniqueImage[]; limited: number } {
+  const maxBytes = maxUploadImageBytes(path);
+  const sized = unique.filter(({ image }) => decodedSize(image.base64) <= maxBytes);
+  const limit = MAX_URL_IMAGES_PER_REQUEST[path];
+  if (limit === undefined) return { eligible: sized, limited: 0 };
+  let budget = Math.max(0, limit - countUrlImages(path, body));
+  const occurrences = new Map<string, number>();
+  for (const key of keys) occurrences.set(key, (occurrences.get(key) ?? 0) + 1);
+  const chosen = new Set<string>();
+  for (const item of [...sized].sort((a, b) => decodedSize(b.image.base64) - decodedSize(a.image.base64))) {
+    const count = occurrences.get(item.key) ?? 1;
+    if (count > budget) continue;
+    chosen.add(item.key);
+    budget -= count;
+  }
+  const eligible = sized.filter(({ key }) => chosen.has(key));
+  return { eligible, limited: sized.length - eligible.length };
+}
+
 function lookupCachedImages(ctx: PrepareContext): CacheLookup {
   const now = Date.now();
-  const maxBytes = maxUploadImageBytes(ctx.path);
   const lookup: CacheLookup = { urls: new Map(), pending: new Map(), candidates: [] };
-  for (const item of ctx.unique) {
-    // Checked before the cache, so a URL uploaded for a more permissive path is never reused here.
-    if (decodedSize(item.image.base64) > maxBytes) continue;
+  for (const item of ctx.eligible) {
     const entry = cachedEntry(ctx.copilot.identity, item.key, now);
     if (entry?.kind === 'url') lookup.urls.set(item.key, entry.url);
     else if (entry?.kind === 'pending') lookup.pending.set(item.key, entry.promise);
@@ -367,7 +404,14 @@ function finish(
     uploaded: counts.uploaded,
     cacheHits: counts.cacheHits,
     inline: ctx.unique.length - attachmentKeys.length,
+    ...(ctx.limited > 0 ? { urlLimited: ctx.limited } : {}),
   };
+  if (ctx.limited > 0) {
+    logger.info('url-image-limit', 'Kept images inline to stay within the per-request URL image limit', {
+      ...fields,
+      limit: MAX_URL_IMAGES_PER_REQUEST[ctx.path],
+    });
+  }
   if (counts.uploaded > 0) logger.info('images-uploaded', 'Replaced inline images with Copilot attachment URLs', fields);
   else logger.debug('images-prepared', 'Prepared inline images for Copilot', fields);
   return { body, attachmentKeys };
@@ -378,6 +422,11 @@ function rewriteBody(ctx: PrepareContext, urls: ReadonlyMap<string, string>): Re
   let index = 0;
   // replaceInlineImages visits inline images in exactly the order collectInlineImages returned them.
   return replaceInlineImages(ctx.path, ctx.body, () => occurrenceUrls[index++]);
+}
+
+/** True when Copilot's gateway accepts this body size for the path (so an inline retry cannot fail with 413). */
+export function withinRequestBodyLimit(path: CopilotApiPath, body: Record<string, unknown>): boolean {
+  return Buffer.byteLength(JSON.stringify(body)) <= requestBodyLimit(path);
 }
 
 function requestBodyLimit(path: CopilotApiPath): number {
