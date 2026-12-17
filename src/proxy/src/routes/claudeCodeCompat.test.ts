@@ -125,7 +125,7 @@ function effortBody(content: unknown = []): Record<string, unknown> {
     messages: [
       { role: 'user', content: 'Initial question' },
       { role: 'system', content, output_config: { effort: 'high' } },
-      { role: 'assistant', content: [{ type: 'thinking', thinking: 'Thinking...', signature: 'opaque@signature' }, { type: 'text', text: 'Prior answer' }] },
+      { role: 'assistant', content: [{ type: 'thinking', thinking: 'Prior reasoning', signature: 'EqQBCkYIBxgCKkBvalidBase64Signature==' }, { type: 'text', text: 'Prior answer' }] },
     ],
   };
 }
@@ -142,6 +142,32 @@ for (const content of [[], [{ type: 'text', text: 'Operator instruction' }]]) {
     assert.equal(prepared.forwardOptions.anthropicVersion, '2023-06-01');
   });
 }
+
+test('message-level effort drops only the thinking blocks Copilot cannot verify and keeps everything else unchanged', () => {
+  const signed = { type: 'thinking', thinking: 'Kept reasoning', signature: 'EqQBCkYIBxgCKkBvalidBase64Signature==' };
+  const toolUse = { type: 'tool_use', id: 'toolu_1', name: 'Read', input: { path: 'a.ts' } };
+  const body = effortBody();
+  const messages = body.messages as Array<Record<string, unknown>>;
+  messages.push(
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_0', content: 'ok' }] },
+    { role: 'assistant', content: [{ type: 'thinking', thinking: 'Unsigned', signature: '' }, toolUse] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'ok' }] },
+    { role: 'assistant', content: [{ type: 'thinking', thinking: 'No signature field' }, signed, { type: 'text', text: 'Done' }] },
+    { role: 'assistant', content: [{ type: 'thinking', thinking: 'Thinking...', signature: 'EqQBvalid==' }, { type: 'thinking', thinking: 'x', signature: 'opaque@signature' }] },
+    { role: 'user', content: [{ type: 'thinking', thinking: 'user-side block is not touched', signature: '' }] },
+  );
+  const original = structuredClone(body);
+  const prepared = prepareClaudeCodeMessagesRequest(protocolRequest(effortBeta), body);
+
+  const expected = structuredClone(original);
+  const expectedMessages = expected.messages as Array<Record<string, unknown>>;
+  expectedMessages[4] = { role: 'assistant', content: [toolUse] };
+  expectedMessages[6] = { role: 'assistant', content: [signed, { type: 'text', text: 'Done' }] };
+  expectedMessages[7] = { role: 'assistant', content: [] };
+  assert.deepEqual(prepared.body, expected);
+  assert.deepEqual(body, original, 'caller input is not mutated');
+  assert.equal(prepared.forwardOptions.anthropicBeta, effortBeta);
+});
 
 test('preserves the complete client beta value rather than a stale allowlist for message-level effort', () => {
   const beta = `${effortBeta},future-compatible-beta-2026-10-01,structured-outputs-2025-11-13`;

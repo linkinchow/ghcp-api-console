@@ -84,8 +84,13 @@ export function prepareClaudeCodeMessagesRequest(
 
 export function preprocessClaudeCodeMessagesBody(body: Record<string, unknown>): Record<string, unknown> {
   const prepared = cloneJson(body) as Record<string, unknown>;
-  // Per-message effort depends on an unchanged conversation and its beta header.
-  if (hasMessageOutputConfig(prepared)) return prepared;
+  // Per-message effort depends on an unchanged conversation and its beta header. The one exception is assistant
+  // thinking blocks Copilot can never verify (missing or foreign signature, "Thinking..." placeholder): it rejects the
+  // whole request with 400 "Invalid `signature` in `thinking` block", and every later turn of the session repeats it.
+  if (hasMessageOutputConfig(prepared)) {
+    filterInvalidAssistantThinkingBlocks(prepared);
+    return prepared;
+  }
   const profile = getAnthropicModelProfile(stringField(prepared.model) ?? '');
 
   stripCacheControlScope(prepared);
