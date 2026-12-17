@@ -34,4 +34,4 @@ configMapGenerator:
 images:
   - name: ghcp-proxy
     newName: docker.io/linkinchow/ghcp-proxy
-    digest: sha256:640f99cd6a28e02d506977b8cffdf77b61e424c3f97996a5baaba45984e5f071
+    digest: sha256:382f312e7f91fde2a93c133fbdd320b947e7c3bbb2ca7b19829ecdd45ec2458a

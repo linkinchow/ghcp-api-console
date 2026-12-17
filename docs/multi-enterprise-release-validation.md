@@ -1,6 +1,39 @@
 # 多企业版发布验证记录
 
-本文记录多企业版（multi-enterprise / multi-slug SSO）候选镜像的发布前验证结果。设计见 [multi-enterprise-design.md](multi-enterprise-design.md)，升级步骤见 [multi-enterprise-upgrade-guide.md](multi-enterprise-upgrade-guide.md)。r5.2（`multi-9a43156-amd64-r5.2`，只更新 Proxy，修复 Claude 5.x thinking）的记录在最前，其后是 r5.1（`multi-ac733a2-amd64-r5.1`，只更新 Proxy），然后是 r5（`multi-09eaf07-amd64-r5`，只更新 Proxy 和 Console）；r4（`multi-ea1a29e-amd64-r4`）它修复了非流式推理被限制在约 300 秒的问题；r3（`multi-f43f27e-amd64-r3`）受该问题和 qs 的 CVE-2026-110816 影响；r2（`multi-4922a4a-amd64-r2`）受 CVE-2026-111181 影响，已被 r3 取代；此前发布的 r1（`multi-41ecffc-amd64-r1`）记录保留在后半部分。
+本文记录多企业版（multi-enterprise / multi-slug SSO）候选镜像的发布前验证结果。设计见 [multi-enterprise-design.md](multi-enterprise-design.md)，升级步骤见 [multi-enterprise-upgrade-guide.md](multi-enterprise-upgrade-guide.md)。r5.3（`multi-274d858-amd64-r5.3`，只更新 Proxy，修复 tool-search beta 透传）的记录在最前，其后是 r5.2（`multi-9a43156-amd64-r5.2`，只更新 Proxy，修复 Claude 5.x thinking），然后是 r5.1（`multi-ac733a2-amd64-r5.1`，只更新 Proxy），然后是 r5（`multi-09eaf07-amd64-r5`，只更新 Proxy 和 Console）；r4（`multi-ea1a29e-amd64-r4`）它修复了非流式推理被限制在约 300 秒的问题；r3（`multi-f43f27e-amd64-r3`）受该问题和 qs 的 CVE-2026-110816 影响；r2（`multi-4922a4a-amd64-r2`）受 CVE-2026-111181 影响，已被 r3 取代；此前发布的 r1（`multi-41ecffc-amd64-r1`）记录保留在后半部分。
+
+## r5.3：multi-274d858-amd64-r5.3（已发布，只更新 Proxy）
+
+源码：`hotfix/r5.3-tool-search-beta` 的 `274d858`（基于 r5.2 的 `274a610`）。Console、SSO、Login 沿用 r5.2 的镜像。
+
+### 0. 与 r5.2 相比的变更
+
+| 问题 | 修复 |
+| --- | --- |
+| Claude Code 带逐轮控制（消息级 `output_config`，beta `per-turn-control-2026-07-01`）的请求跳过兼容预处理，`anthropic-beta` 原样转发；关闭兼容模式（`X-Claude-Code-Optimized: false`）时同样原样转发。Claude Code 在有延迟加载工具时会带 `tool-search-tool-2025-10-19`，Copilot 返回 400 `unsupported beta header(s): tool-search-tool-2025-10-19` | 这两条原样转发路径把 `tool-search-tool-*` 换成 Copilot 支持的 `advanced-tool-use-2025-11-20`（与兼容模式普通路径为延迟加载工具补的 beta 相同），其余 beta 保持原顺序并去重；请求体不变 |
+
+真实 Copilot 实测（专用测试调用方，Opus 5.5 和 Haiku 5.5，带延迟加载工具的逐轮请求）：原样带 `tool-search-tool-2025-10-19` 返回 400；换成 `advanced-tool-use-2025-11-20` 或去掉都返回 200；去掉 `per-turn-control-2026-07-01` 返回 400（`messages.1.output_config: Extra inputs are not permitted`），所以该 beta 必须保留。
+
+### 1. 镜像
+
+用 `deploy/images/Dockerfile.release`（`RELEASE_LINE=multi`，Node 22，`NPM_REGISTRY` 使用组织批准的内部 npm 源）从 `git archive 274d858` 构建：本地镜像 `ghcp-proxy:multi-274d858-amd64-r5.3`，镜像 ID `sha256:da29d19da80ad725d721ef75d41604cb5a7da0e85ad326f76a50079405ada43b`。与 r5.1 镜像逐文件比对 `/app`：只有 `dist/routes/anthropicModelProfiles.js`（r5.2 的修复）、`dist/routes/claudeCodeCompat.js`、`dist/routes/compatible.js` 不同。
+
+### 2. 测试（提交 `274d858`）
+
+- 类型检查通过。
+- `claudeCodeCompat`、`messagesProtocolForwarding` 等相关文件 64/64（新增：逐轮请求把 tool-search 换成 advanced-tool-use 并保持其他 beta 顺序；无 tool-search 时不改动且去重；兼容模式开和关两种情况下 Messages 转发都换掉 tool-search 且请求体不变）。
+- Proxy 整套 783 个中 4 个失败，均为 r5 已记录的 Windows + Node 26 环境问题。
+- 镜像内冒烟：逐轮请求的 beta 变为 `claude-code-20250219,per-turn-control-2026-07-01,advanced-tool-use-2025-11-20`；服务能正常启动。
+- r5.2 上线后回归（真实 Copilot，兼容模式默认开启）：Haiku、Sonnet、Opus 5.5 各 14 种请求形态（不带 thinking；adaptive 不带 effort 及 5 档 effort；旧式 `enabled`；`max_tokens=512`；1M 上下文 beta；流式；`tool_choice: any`；延迟加载工具 + tool-search beta；历史中有未签名 thinking 块）共 42 个请求全部 200。
+
+### 2.1 发布
+
+已发布到 Docker Hub（2026-12-17）：
+
+| 组件 | 按 digest 引用 |
+| --- | --- |
+| Proxy | `docker.io/linkinchow/ghcp-proxy@sha256:382f312e7f91fde2a93c133fbdd320b947e7c3bbb2ca7b19829ecdd45ec2458a` |
+| SSO、Login、Console | 沿用 r5.1（见 r5.1 一节） |
 
 ## r5.2：multi-9a43156-amd64-r5.2（已发布，只更新 Proxy）
 
