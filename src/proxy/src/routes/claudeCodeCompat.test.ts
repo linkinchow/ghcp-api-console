@@ -243,3 +243,53 @@ function request(headers: Record<string, string> = {}): Request {
   const header = (name: string): string | undefined => lower.get(name.toLowerCase());
   return { get: header, header } as Request;
 }
+
+const CLAUDE_5_MODELS = ['claude-haiku-5.5', 'claude-haiku-5-5', 'claude-sonnet-5.5', 'claude-opus-5.5', 'claude-haiku-5-5-20261201'];
+
+for (const model of CLAUDE_5_MODELS) {
+  test(`keeps adaptive thinking and effort for ${model} above the 1024-token legacy threshold`, () => {
+    const prepared = preprocessClaudeCodeMessagesBody({
+      model,
+      max_tokens: 32_000,
+      thinking: { type: 'adaptive' },
+      output_config: { effort: 'xhigh' },
+      messages: [{ role: 'user', content: 'Hi' }],
+    });
+    assert.deepEqual(prepared.thinking, { type: 'adaptive' });
+    assert.deepEqual(prepared.output_config, { effort: 'xhigh' });
+  });
+
+  test(`converts legacy enabled thinking to adaptive for ${model}`, () => {
+    const prepared = preprocessClaudeCodeMessagesBody({
+      model,
+      max_tokens: 4096,
+      thinking: { type: 'enabled', budget_tokens: 2048 },
+      messages: [{ role: 'user', content: 'Hi' }],
+    });
+    assert.deepEqual(prepared.thinking, { type: 'adaptive' });
+  });
+}
+
+test('keeps the 1M-context beta for Haiku 5.5 but still strips it for Haiku 4.5', () => {
+  const haiku55 = prepareClaudeCodeMessagesRequest(protocolRequest('context-1m-2025-08-07'), {
+    model: 'claude-haiku-5.5', messages: [{ role: 'user', content: 'Hi' }],
+  });
+  assert.equal(haiku55.forwardOptions.anthropicBeta, 'context-1m-2025-08-07');
+
+  const haiku45 = prepareClaudeCodeMessagesRequest(protocolRequest('context-1m-2025-08-07'), {
+    model: 'claude-haiku-4.5', messages: [{ role: 'user', content: 'Hi' }],
+  });
+  assert.equal(haiku45.forwardOptions.anthropicBeta, undefined);
+});
+
+test('still converts adaptive thinking to an enabled budget for Haiku 4.5', () => {
+  const prepared = preprocessClaudeCodeMessagesBody({
+    model: 'claude-haiku-4.5',
+    max_tokens: 4096,
+    thinking: { type: 'adaptive' },
+    output_config: { effort: 'high' },
+    messages: [{ role: 'user', content: 'Hi' }],
+  });
+  assert.deepEqual(prepared.thinking, { type: 'enabled', budget_tokens: 4095 });
+  assert.equal(prepared.output_config, undefined);
+});

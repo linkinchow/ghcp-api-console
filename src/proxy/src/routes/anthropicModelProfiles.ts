@@ -63,6 +63,12 @@ export function getAnthropicModelProfile(modelId: string): AnthropicModelProfile
   const exact = PROFILES.get(canonicalId);
   if (exact) return exact;
 
+  // Claude 5 and later (haiku-5-5, sonnet-5-5, opus-5-5, ...) reject `thinking.type: "enabled"` with
+  // 400 "Use thinking.type.adaptive and output_config.effort"; verified against Copilot for all three 5.5 models.
+  const family = /^claude-(haiku|sonnet|opus)-(\d+)(?:$|-)/i.exec(canonicalId);
+  if (family && Number(family[2]) >= 5) {
+    return profile(canonicalId, ADAPTIVE_ONLY);
+  }
   if (/(^|-)haiku(-|$)/i.test(canonicalId)) {
     return profile(canonicalId, ENABLED_ONLY, { stripBetas: ['context-1m-*'] });
   }
