@@ -126,6 +126,17 @@ for (const optimized of [false, true]) {
   });
 }
 
+for (const optimized of [false, true]) {
+  test(`${optimized ? 'optimized' : 'plain'} Messages swaps the tool-search beta Copilot rejects for advanced-tool-use`, async () => {
+    const payload = body('Operator instruction');
+    const expected = structuredClone(payload);
+    const response = await request(payload, optimized, `claude-code-20250219,${beta},tool-search-tool-2025-10-19`);
+    assert.equal(response.status, 200);
+    assert.equal(forwarded.at(-1)!.headers.get('anthropic-beta'), `claude-code-20250219,${beta},advanced-tool-use-2025-11-20`);
+    assert.deepEqual(forwarded.at(-1)!.body, { ...expected, model: 'claude-opus-5.5' });
+  });
+}
+
 test('plain legacy Messages forwards protocol headers without enabling body adaptation', async () => {
   const payload = { model: 'claude-opus-5.5', max_tokens: 8, messages: [{ role: 'user', content: 'hello' }] };
   const response = await request(payload, false, 'future-compatible-beta-2026-10-01');

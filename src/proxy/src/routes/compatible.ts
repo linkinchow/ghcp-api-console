@@ -39,6 +39,7 @@ import {
   estimateInputTokens,
   isTokenCountFallbackStatus,
   prepareClaudeCodeMessagesRequest,
+  replaceToolSearchBeta,
   shouldTranslateWebSearchError,
   webSearchUnsupportedMessage,
 } from './claudeCodeCompat.js';
@@ -379,7 +380,7 @@ function prepareForward(
         ...(path === '/v1/messages' ? {
           anthropicVersion: req.get('anthropic-version'),
           // `safeguards` and the dangerous-tool-use-* betas are stripped (or passed through) as a pair.
-          anthropicBeta: config.safeguardsMode === 'off' ? req.get('anthropic-beta') : stripDangerousToolUseBetas(req.get('anthropic-beta')),
+          anthropicBeta: replaceToolSearchBeta(config.safeguardsMode === 'off' ? req.get('anthropic-beta') : stripDangerousToolUseBetas(req.get('anthropic-beta'))),
         } : {}),
         visionRequest: containsImageContent(path, extracted.body),
       },

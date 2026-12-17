@@ -70,7 +70,7 @@ export function prepareClaudeCodeMessagesRequest(
       claudeCodeOptimized: true,
       anthropicVersion: headerValue(req, 'anthropic-version') ?? DEFAULT_ANTHROPIC_VERSION,
       anthropicBeta: hasMessageOutputConfig(prepared)
-        ? headerValue(req, 'anthropic-beta')
+        ? replaceToolSearchBeta(headerValue(req, 'anthropic-beta'))
         : anthropicBetaHeader(req, prepared, profile, options),
       visionRequest: containsImageContent('/v1/messages', prepared),
       initiator: intent.initiator,
@@ -98,6 +98,28 @@ export function preprocessClaudeCodeMessagesBody(body: Record<string, unknown>):
   rewriteMidConversationSystemMessages(prepared, profile);
   fixTrailingAssistantMessage(prepared);
   return prepared;
+}
+
+/**
+ * Copilot rejects `tool-search-tool-*` with 400 "unsupported beta header(s)" but serves deferred tools
+ * (`defer_loading`) under `advanced-tool-use-2025-11-20`, the beta the legacy allowlist path already sends.
+ * Header values that are otherwise forwarded verbatim (message-level effort, non-optimized Messages) get this one
+ * substitution in place; everything else, including order and unknown betas, is kept.
+ */
+export function replaceToolSearchBeta(header: string | undefined): string | undefined {
+  if (!header) return header;
+  const betas = header.split(',').map((beta) => beta.trim()).filter(Boolean);
+  if (!betas.some(isToolSearchBeta)) return header;
+  const replaced: string[] = [];
+  for (const beta of betas) {
+    const next = isToolSearchBeta(beta) ? ADVANCED_TOOL_USE_BETA : beta;
+    if (!replaced.includes(next)) replaced.push(next);
+  }
+  return replaced.join(',');
+}
+
+function isToolSearchBeta(beta: string): boolean {
+  return beta.startsWith('tool-search-tool-');
 }
 
 function hasMessageOutputConfig(body: Record<string, unknown>): boolean {

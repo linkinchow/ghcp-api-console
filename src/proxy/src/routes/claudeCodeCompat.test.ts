@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Request } from 'express';
 import { config } from '../config.js';
-import { estimateInputTokens, prepareClaudeCodeMessagesRequest, preprocessClaudeCodeMessagesBody } from './claudeCodeCompat.js';
+import { estimateInputTokens, prepareClaudeCodeMessagesRequest, preprocessClaudeCodeMessagesBody, replaceToolSearchBeta } from './claudeCodeCompat.js';
 
 test('keeps text outside a tool result that contains a tool reference', () => {
   const prepared = preprocessClaudeCodeMessagesBody({
@@ -292,4 +292,18 @@ test('still converts adaptive thinking to an enabled budget for Haiku 4.5', () =
   });
   assert.deepEqual(prepared.thinking, { type: 'enabled', budget_tokens: 4095 });
   assert.equal(prepared.output_config, undefined);
+});
+
+test('message-level effort swaps tool-search for advanced-tool-use and keeps every other beta in order', () => {
+  const beta = `claude-code-20250219,${effortBeta},tool-search-tool-2025-10-19,future-compatible-beta-2026-10-01`;
+  const prepared = prepareClaudeCodeMessagesRequest(protocolRequest(beta), effortBody());
+  assert.equal(prepared.forwardOptions.anthropicBeta, `claude-code-20250219,${effortBeta},advanced-tool-use-2025-11-20,future-compatible-beta-2026-10-01`);
+  assert.deepEqual(prepared.body.messages, effortBody().messages);
+});
+
+test('replaceToolSearchBeta leaves headers without tool-search untouched and de-duplicates', () => {
+  assert.equal(replaceToolSearchBeta(undefined), undefined);
+  assert.equal(replaceToolSearchBeta('a-beta, b-beta'), 'a-beta, b-beta');
+  assert.equal(replaceToolSearchBeta('advanced-tool-use-2025-11-20,tool-search-tool-2025-10-19'), 'advanced-tool-use-2025-11-20');
+  assert.equal(replaceToolSearchBeta('tool-search-tool-2025-10-19, tool-search-tool-2026-01-01'), 'advanced-tool-use-2025-11-20');
 });
