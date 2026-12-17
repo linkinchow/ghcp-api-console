@@ -1,6 +1,40 @@
 # 多企业版发布验证记录
 
-本文记录多企业版（multi-enterprise / multi-slug SSO）候选镜像的发布前验证结果。设计见 [multi-enterprise-design.md](multi-enterprise-design.md)，升级步骤见 [multi-enterprise-upgrade-guide.md](multi-enterprise-upgrade-guide.md)。r5.1（`multi-ac733a2-amd64-r5.1`，只更新 Proxy）的记录在最前，其后是 r5（`multi-09eaf07-amd64-r5`，只更新 Proxy 和 Console）；r4（`multi-ea1a29e-amd64-r4`）它修复了非流式推理被限制在约 300 秒的问题；r3（`multi-f43f27e-amd64-r3`）受该问题和 qs 的 CVE-2026-110816 影响；r2（`multi-4922a4a-amd64-r2`）受 CVE-2026-111181 影响，已被 r3 取代；此前发布的 r1（`multi-41ecffc-amd64-r1`）记录保留在后半部分。
+本文记录多企业版（multi-enterprise / multi-slug SSO）候选镜像的发布前验证结果。设计见 [multi-enterprise-design.md](multi-enterprise-design.md)，升级步骤见 [multi-enterprise-upgrade-guide.md](multi-enterprise-upgrade-guide.md)。r5.2（`multi-9a43156-amd64-r5.2`，只更新 Proxy，修复 Claude 5.x thinking）的记录在最前，其后是 r5.1（`multi-ac733a2-amd64-r5.1`，只更新 Proxy），然后是 r5（`multi-09eaf07-amd64-r5`，只更新 Proxy 和 Console）；r4（`multi-ea1a29e-amd64-r4`）它修复了非流式推理被限制在约 300 秒的问题；r3（`multi-f43f27e-amd64-r3`）受该问题和 qs 的 CVE-2026-110816 影响；r2（`multi-4922a4a-amd64-r2`）受 CVE-2026-111181 影响，已被 r3 取代；此前发布的 r1（`multi-41ecffc-amd64-r1`）记录保留在后半部分。
+
+## r5.2：multi-9a43156-amd64-r5.2（已发布，只更新 Proxy）
+
+源码：`hotfix/r5.2-haiku5-thinking` 的 `9a43156`（基于 r5.1 的 `88c7b9a`）。Console、SSO、Login 沿用 r5.1 的镜像。
+
+### 0. 与 r5.1 相比的变更
+
+| 问题 | 修复 |
+| --- | --- |
+| Claude Code 兼容模式的模型档案对名字带 `haiku` 的模型一律按 Haiku 4.5 处理（只支持 `thinking.type: "enabled"`）。Haiku 5.5 因此被套用旧规则：`max_tokens > 1024` 时 adaptive thinking 被改成 `enabled` + `budget_tokens`、`output_config.effort` 被删除，Copilot 返回 400 `"thinking.type.enabled" is not supported for this model`；`max_tokens ≤ 1024` 时 thinking 被删除 | Claude 5 及以后（`claude-haiku-5-5`、`claude-sonnet-5-5`、`claude-opus-5-5` 等）改用只支持 adaptive 的档案：adaptive 和 effort 原样转发，旧式 `enabled` 转成 adaptive，保留 1M 上下文 beta。Haiku 4.5 及更早的行为不变 |
+
+真实 Copilot 实测（专用测试调用方，`X-Claude-Code-Optimized: false` 直接透传）：Haiku、Sonnet、Opus 5.5 都拒绝 `thinking.type: "enabled"`；adaptive 不带 effort 以及 effort 为 `low`、`medium`、`high`、`xhigh`、`max` 都返回 200。`thinking.type: "disabled"` 只有 Haiku 5.5 接受（Sonnet 5.5 要求 `between_tools`，Opus 5.5 要求 adaptive 加低 effort），本次不改写 `disabled`。
+
+### 1. 镜像
+
+用 `deploy/images/Dockerfile.release`（`RELEASE_LINE=multi`，Node 22）从 `git archive 9a43156` 构建：本地镜像 `ghcp-proxy:multi-9a43156-amd64-r5.2`，镜像 ID `sha256:0028953d903c73fcb7ba0d6be6fc07104d90a76c8e235b8fbd45b10e42940b83`。构建机所在网络屏蔽了 `registry.npmjs.org`，因此 `NPM_REGISTRY` 使用组织批准的内部 npm 源（锁文件版本和完整性校验不变）。与 r5.1 镜像逐文件比对 `/app`（6772 个文件）：只有 `dist/routes/anthropicModelProfiles.js` 不同；Node 版本和系统包一致。
+
+### 2. 单元测试（提交 `9a43156`）
+
+- 类型检查通过。
+- `claudeCodeCompat` 28/28（新增 14 个：Claude 5.x 各写法保留 adaptive 和 effort、旧式 `enabled` 转 adaptive、带日期后缀的 ID、Haiku 5.5 保留 1M beta、Haiku 4.5 仍转旧式）。
+- Proxy 整套 779 个中 4 个失败，均为 r5 已记录的 Windows + Node 26 环境问题。
+- 镜像内冒烟：`claude-haiku-5-5` 在 `max_tokens=32000` 下 adaptive + high 原样保留；`claude-haiku-4.5` 仍转成 `enabled`；服务能正常启动和退出。
+
+未在 Azure 测试环境验证：mock 上游无法验证 Copilot 对 thinking 参数的接受情况；上线后用专用测试调用方在兼容模式下验证。
+
+### 2.1 发布
+
+已发布到 Docker Hub（2026-12-17）：
+
+| 组件 | 按 digest 引用 |
+| --- | --- |
+| Proxy | `docker.io/linkinchow/ghcp-proxy@sha256:640f99cd6a28e02d506977b8cffdf77b61e424c3f97996a5baaba45984e5f071` |
+| SSO、Login、Console | 沿用 r5.1（见下节） |
 
 ## r5.1：multi-ac733a2-amd64-r5.1（已发布，只更新 Proxy）
 
