@@ -1,6 +1,40 @@
 # 多企业版发布验证记录
 
-本文记录多企业版（multi-enterprise / multi-slug SSO）候选镜像的发布前验证结果。设计见 [multi-enterprise-design.md](multi-enterprise-design.md)，升级步骤见 [multi-enterprise-upgrade-guide.md](multi-enterprise-upgrade-guide.md)。r5.3（`multi-274d858-amd64-r5.3`，只更新 Proxy，修复 tool-search beta 透传）的记录在最前，其后是 r5.2（`multi-9a43156-amd64-r5.2`，只更新 Proxy，修复 Claude 5.x thinking），然后是 r5.1（`multi-ac733a2-amd64-r5.1`，只更新 Proxy），然后是 r5（`multi-09eaf07-amd64-r5`，只更新 Proxy 和 Console）；r4（`multi-ea1a29e-amd64-r4`）它修复了非流式推理被限制在约 300 秒的问题；r3（`multi-f43f27e-amd64-r3`）受该问题和 qs 的 CVE-2026-110816 影响；r2（`multi-4922a4a-amd64-r2`）受 CVE-2026-111181 影响，已被 r3 取代；此前发布的 r1（`multi-41ecffc-amd64-r1`）记录保留在后半部分。
+本文记录多企业版（multi-enterprise / multi-slug SSO）候选镜像的发布前验证结果。设计见 [multi-enterprise-design.md](multi-enterprise-design.md)，升级步骤见 [multi-enterprise-upgrade-guide.md](multi-enterprise-upgrade-guide.md)。r5.4（`multi-5e75aa0-amd64-r5.4`，只更新 Proxy，逐轮请求过滤无效 thinking 块）的记录在最前，其后是 r5.3（`multi-274d858-amd64-r5.3`，只更新 Proxy，修复 tool-search beta 透传），然后是 r5.2（`multi-9a43156-amd64-r5.2`，只更新 Proxy，修复 Claude 5.x thinking），然后是 r5.1（`multi-ac733a2-amd64-r5.1`，只更新 Proxy），然后是 r5（`multi-09eaf07-amd64-r5`，只更新 Proxy 和 Console）；r4（`multi-ea1a29e-amd64-r4`）它修复了非流式推理被限制在约 300 秒的问题；r3（`multi-f43f27e-amd64-r3`）受该问题和 qs 的 CVE-2026-110816 影响；r2（`multi-4922a4a-amd64-r2`）受 CVE-2026-111181 影响，已被 r3 取代；此前发布的 r1（`multi-41ecffc-amd64-r1`）记录保留在后半部分。
+
+## r5.4：multi-5e75aa0-amd64-r5.4（已发布，只更新 Proxy）
+
+源码：`hotfix/r5.4-per-turn-thinking` 的 `5e75aa0`（基于 r5.3 的 `76da0ae`）。Console、SSO、Login 沿用 r5.3 的镜像。
+
+### 0. 与 r5.3 相比的变更
+
+| 问题 | 修复 |
+| --- | --- |
+| 带消息级 `output_config`（逐轮控制）的请求跳过兼容预处理，助手消息里 Copilot 无法校验的 thinking 块（缺少签名、签名为空或含 `@`、占位文本 `Thinking...`）原样转发；Copilot 返回 400 `` messages.N.content.N: Invalid `signature` in `thinking` block ``，会话之后每一轮都带同样的历史，持续失败 | 逐轮路径也执行普通路径一直使用的无效 thinking 块过滤；请求体其他部分和 beta 头不变（tool-search 替换沿用 r5.3） |
+
+范围依据：统计生产环境错误诊断中所有逐轮请求的失败，跳过兼容处理导致的只有图片超限（r5.1 已修）、tool-search beta（r5.3 已修）和本项，其余逐轮路径跳过的处理没有对应失败，本次不改。
+
+真实 Copilot 实测（专用测试调用方）：Haiku、Opus 5.5 返回的 thinking 签名为约 950 字符的 base64，不含 `@`，不会被过滤；Copilot 签名的 thinking 块在逐轮请求中回传（兼容模式开和关）都返回 200；助手消息内容为空数组时也返回 200。
+
+### 1. 镜像
+
+用 `deploy/images/Dockerfile.release`（`RELEASE_LINE=multi`，Node 22，`NPM_REGISTRY` 使用组织批准的内部 npm 源）从 `git archive 5e75aa0` 构建：本地镜像 `ghcp-proxy:multi-5e75aa0-amd64-r5.4`，镜像 ID `sha256:0b9ae972658a3a5a85682a753fc373de485c68806ad588e8e8da0b9720547b6e`。与 r5.3 镜像逐文件比对 `/app`（6772 个文件）：只有 `dist/routes/claudeCodeCompat.js` 不同。
+
+### 2. 测试（提交 `5e75aa0`）
+
+- 类型检查通过。
+- `claudeCodeCompat`、`messagesProtocolForwarding` 45/45。新增用例：逐轮请求只删除无效 thinking 块（缺少签名、空签名、含 `@` 的签名、占位文本），保留有效签名的块、tool_use、文本和用户消息；去掉修复时该用例失败。原“逐轮请求保留全部历史”用例的样例改为有效签名，继续校验其余内容不变。
+- Proxy 整套 784 个中 4 个失败，与 r5.3 相同，均为 r5 已记录的 Windows + Node 26 环境问题。
+- 镜像内冒烟：逐轮请求中未签名的 thinking 块被删除、有签名的保留，system 消息与 `output_config` 不变，beta 头中 tool-search 换成 advanced-tool-use；服务能正常启动。
+
+### 2.1 发布
+
+已发布到 Docker Hub（2026-12-17）：
+
+| 组件 | 按 digest 引用 |
+| --- | --- |
+| Proxy | `docker.io/linkinchow/ghcp-proxy@sha256:992fbb399a2eb2e6d52687109ad12f34c33fd4cafafb5789ea20f41bb0deb7ae` |
+| SSO、Login、Console | 沿用 r5.1（见 r5.1 一节） |
 
 ## r5.3：multi-274d858-amd64-r5.3（已发布，只更新 Proxy）
 

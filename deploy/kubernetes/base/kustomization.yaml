@@ -25,7 +25,7 @@ resources:
 images:
   - name: ghcp-proxy
     newName: docker.io/linkinchow/ghcp-proxy
-    digest: sha256:382f312e7f91fde2a93c133fbdd320b947e7c3bbb2ca7b19829ecdd45ec2458a
+    digest: sha256:992fbb399a2eb2e6d52687109ad12f34c33fd4cafafb5789ea20f41bb0deb7ae
   - name: ghcp-sso
     newName: docker.io/linkinchow/ghcp-sso
     digest: sha256:12d60ca0b55e593bb5163d044b906640f033b9a2e767568dea7fb30ac8a35919
