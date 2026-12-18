@@ -32,7 +32,7 @@
 `qualification-run.mjs`（所有模式）、`idle-target-cap-check.mjs`、`shutdown-keepalive-check.mjs` 的每条 Docker 命令都显式带 `--context <名称>`：
 
 - 名称取自 `RELEASE_QUALIFICATION_DOCKER_CONTEXT`，默认 `default`（与 `tests/enterprise-phase5`、`tests/enterprise-phase7` 相同）。在 Linux/WSL 上 `default` 就是本机 Docker Engine（`unix:///var/run/docker.sock`）；在 Windows 上是 `npipe:////./pipe/docker_engine`，Docker Desktop 运行时也由它提供。
-- 只接受本机引擎：调用方环境里设置了 `DOCKER_HOST` 或 `DOCKER_CONTEXT` 时直接拒绝运行（`remote_docker_refused`）；所选 context 的端点（`docker context inspect`）必须是 `unix:///…` 或 `npipe:////./pipe/…`，`tcp://`、`ssh://` 等一律拒绝。`multi-controller.mjs` 启动时做同样的环境检查。
+- 只接受本机引擎：调用方环境里设置了 `DOCKER_HOST` 或 `DOCKER_CONTEXT` 时直接拒绝运行（`remote_docker_refused`）；所选 context 的端点（`docker context inspect`）在 Linux/WSL 上必须是 `unix:///…`、在 Windows 上必须是 `npipe:////./pipe/…`，`tcp://`、`ssh://` 等一律拒绝（因此 WSL 里 Docker Desktop 留下的 `desktop-linux` 也会被拒绝）。失败代码 `remote_docker_refused`、`docker_context_invalid`、`docker_context_unavailable` 写入报告的 `failure`。`multi-controller.mjs` 启动时做同样的环境检查。
 - 报告记录实际使用的 context 与端点（`docker: { name, endpoint }`）。
 
 与旧版本的差异（仍在用 Docker Desktop 的人请注意）：

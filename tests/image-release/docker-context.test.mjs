@@ -12,30 +12,40 @@ test('context name defaults to `default`, as in the phase5/phase7 tests', () => 
   assert.equal(dockerContextName({ [CONTEXT_VARIABLE]: 'desktop-linux' }), 'desktop-linux');
 });
 
+// The runners only put snake_case fixture failures in their reports.
+const refused = { message: 'remote_docker_refused', fixtureFailure: true };
+
 test('DOCKER_HOST and DOCKER_CONTEXT are refused, not ignored', () => {
-  assert.throws(() => dockerContextName({ DOCKER_HOST: 'tcp://10.0.0.5:2375' }), /remote_docker_refused/);
-  assert.throws(() => dockerContextName({ DOCKER_HOST: 'unix:///var/run/docker.sock' }), /remote_docker_refused/);
-  assert.throws(() => dockerContextName({ DOCKER_CONTEXT: 'default' }), /remote_docker_refused/);
-  assert.throws(() => dockerContextName({ DOCKER_CONTEXT: 'x', [CONTEXT_VARIABLE]: 'x' }), /remote_docker_refused/);
+  assert.throws(() => dockerContextName({ DOCKER_HOST: 'tcp://10.0.0.5:2375' }), { ...refused, detail: /DOCKER_HOST/ });
+  assert.throws(() => dockerContextName({ DOCKER_HOST: 'unix:///var/run/docker.sock' }), refused);
+  assert.throws(() => dockerContextName({ DOCKER_CONTEXT: 'default' }), { ...refused, detail: /DOCKER_CONTEXT/ });
+  assert.throws(() => dockerContextName({ DOCKER_CONTEXT: 'x', [CONTEXT_VARIABLE]: 'x' }), refused);
 });
 
 test('context names follow Docker’s rule; nothing that could become a CLI flag', () => {
   for (const bad of ['-H', '--host=tcp://x', 'a b', 'a/b', '.hidden', 'ctx;rm']) {
-    assert.throws(() => dockerContextName({ [CONTEXT_VARIABLE]: bad }), /invalid context name/, bad);
+    assert.throws(() => dockerContextName({ [CONTEXT_VARIABLE]: bad }),
+      { message: 'docker_context_invalid', fixtureFailure: true }, bad);
   }
   for (const good of ['default', 'desktop-linux', 'wsl.engine_1', 'rootless+1']) {
     assert.equal(dockerContextName({ [CONTEXT_VARIABLE]: good }), good);
   }
 });
 
-test('only unix sockets and Windows named pipes count as local', () => {
-  for (const local of ['unix:///var/run/docker.sock', 'unix:///run/user/1000/docker.sock',
-    'npipe:////./pipe/docker_engine', 'npipe:////./pipe/dockerDesktopLinuxEngine']) {
-    assert.equal(isLocalDockerEndpoint(local), true, local);
+test('local means a unix socket on Linux/macOS and a local named pipe on Windows', () => {
+  for (const socket of ['unix:///var/run/docker.sock', 'unix:///run/user/1000/docker.sock']) {
+    assert.equal(isLocalDockerEndpoint(socket, 'linux'), true, socket);
+    assert.equal(isLocalDockerEndpoint(socket, 'win32'), false, socket);
+  }
+  for (const pipe of ['npipe:////./pipe/docker_engine', 'npipe:////./pipe/dockerDesktopLinuxEngine']) {
+    assert.equal(isLocalDockerEndpoint(pipe, 'win32'), true, pipe);
+    // Docker Desktop's context left behind in WSL: a pipe means nothing on Linux.
+    assert.equal(isLocalDockerEndpoint(pipe, 'linux'), false, pipe);
   }
   for (const remote of ['tcp://127.0.0.1:2375', 'tcp://10.0.0.5:2376', 'ssh://user@host', 'unix://relative.sock',
     'npipe:////remote-host/pipe/docker_engine', 'http://localhost:2375', '', undefined, null]) {
-    assert.equal(isLocalDockerEndpoint(remote), false, String(remote));
+    assert.equal(isLocalDockerEndpoint(remote, 'linux'), false, String(remote));
+    assert.equal(isLocalDockerEndpoint(remote, 'win32'), false, String(remote));
   }
 });
 
@@ -45,17 +55,19 @@ test('resolveDockerContext checks the inspected endpoint of the chosen context',
     seen.push(name);
     return endpoint;
   };
-  assert.deepEqual(resolveDockerContext({}, inspect('unix:///var/run/docker.sock')),
+  assert.deepEqual(resolveDockerContext({}, inspect('unix:///var/run/docker.sock'), 'linux'),
     { name: 'default', endpoint: 'unix:///var/run/docker.sock' });
-  assert.deepEqual(resolveDockerContext({ [CONTEXT_VARIABLE]: 'desktop-linux' },
-    inspect('npipe:////./pipe/dockerDesktopLinuxEngine')),
-  { name: 'desktop-linux', endpoint: 'npipe:////./pipe/dockerDesktopLinuxEngine' });
+  const desktop = { [CONTEXT_VARIABLE]: 'desktop-linux' };
+  assert.deepEqual(resolveDockerContext(desktop, inspect('npipe:////./pipe/dockerDesktopLinuxEngine'), 'win32'),
+    { name: 'desktop-linux', endpoint: 'npipe:////./pipe/dockerDesktopLinuxEngine' });
   assert.deepEqual(seen, ['default', 'desktop-linux']);
-  assert.throws(() => resolveDockerContext({ [CONTEXT_VARIABLE]: 'remote' }, inspect('ssh://ops@build-host')),
-    /remote_docker_refused: context remote endpoint ssh:\/\/ops@build-host/);
-  assert.throws(() => resolveDockerContext({ [CONTEXT_VARIABLE]: 'tcp' }, inspect('tcp://127.0.0.1:2375')),
-    /remote_docker_refused/);
+  assert.throws(() => resolveDockerContext(desktop, inspect('npipe:////./pipe/dockerDesktopLinuxEngine'), 'linux'),
+    { ...refused,
+      detail: 'context desktop-linux has endpoint npipe:////./pipe/dockerDesktopLinuxEngine, not a local unix socket' });
+  assert.throws(() => resolveDockerContext({ [CONTEXT_VARIABLE]: 'remote' }, inspect('ssh://ops@build-host'), 'linux'),
+    { ...refused, detail: /ssh:\/\/ops@build-host/ });
+  assert.throws(() => resolveDockerContext({ [CONTEXT_VARIABLE]: 'tcp' }, inspect('tcp://127.0.0.1:2375'), 'win32'),
+    refused);
   // The environment is checked before anything is inspected.
-  assert.throws(() => resolveDockerContext({ DOCKER_HOST: 'tcp://x:2375' }, () => assert.fail('inspected')),
-    /remote_docker_refused/);
+  assert.throws(() => resolveDockerContext({ DOCKER_HOST: 'tcp://x:2375' }, () => assert.fail('inspected')), refused);
 });
