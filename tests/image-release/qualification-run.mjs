@@ -1,17 +1,19 @@
 // One-shot coordinator, intended to be spawned by the parent's preview controller.
 // No image builds, pulls, .env, deployment credentials, real model catalogue or Login tasks.
-// ALL mutations are confined to PROJECT; Docker commands <=120s, whole run <=18 min (Docker Desktop can be slow).
+// ALL mutations are confined to PROJECT; Docker commands <=120s, whole run <=18 min (a busy local engine is slow).
+// Docker context: RELEASE_QUALIFICATION_DOCKER_CONTEXT (default `default`), local endpoints only (docker-context.mjs).
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { resolveDockerContext } from './docker-context.mjs';
 import { COMPOSE, loadState, PROJECT, ROOT, sha } from './qualification-prepare.mjs';
 import { MULTI_MODES } from './qualification-multi-lib.mjs';
 
 const APPS = ['proxy', 'proxy2', 'console', 'sso', 'login'];
 const ALL = ['mysql', 'mock', ...APPS, 'bridge'];
-const CONTEXT = 'desktop-linux';
+let CONTEXT;
 const started = Date.now();
 const activeEnd = started + 900000;
 const finalEnd = started + 1080000;
@@ -564,6 +566,8 @@ async function main() {
   check(!process.env.RELEASE_QUALIFICATION_MODE || freshCandidate, 'invalid_qualification_mode');
   if (freshCandidate) current = 'candidate';
   report.mode = freshCandidate ? 'candidate-fresh' : 'baseline-upgrade-rollback';
+  report.docker = resolveDockerContext();
+  CONTEXT = report.docker.name;
   state = await loadState(resolve(process.argv[2]));
   await writeFile(join(state.directory, 'started.lock'), `${new Date().toISOString()}\n`, { flag: 'wx', mode: 0o600 });
 
@@ -636,7 +640,7 @@ async function main() {
 
   owned = true;
   await legacyCommandCheck();
-  // A fresh MySQL volume can take minutes to initialise when Docker Desktop disk I/O is slow.
+  // A fresh MySQL volume can take minutes to initialise when the engine's disk I/O is slow.
   await compose(['up', '-d', '--no-build', '--pull', 'never', '--wait', '--wait-timeout', '300'], { timeout: 320000 });
   await verifyOwnedContainers();
   smoke = await import(pathToFileURL(join(state.directory, 'fixtures/mysql-smoke.mjs')).href);

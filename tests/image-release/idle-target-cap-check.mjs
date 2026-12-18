@@ -12,10 +12,10 @@
 //
 // Inputs: RELEASE_QUALIFICATION_PROJECT (ghcp-release-qualification-<suffix>), RELEASE_QUALIFICATION_CANDIDATE_TAG,
 // RELEASE_QUALIFICATION_MYSQL_IMAGE (cached mysql:8.4), RELEASE_QUALIFICATION_ISOLATED_SUBNET (unused 10.x.y.0/24),
-// optional RELEASE_QUALIFICATION_CONTROL_TAG.
+// optional RELEASE_QUALIFICATION_CONTROL_TAG, optional RELEASE_QUALIFICATION_DOCKER_CONTEXT (docker-context.mjs).
 import { spawnSync } from 'node:child_process';
+import { resolveDockerContext } from './docker-context.mjs';
 
-const CONTEXT = 'desktop-linux';
 const PROJECT = process.env.RELEASE_QUALIFICATION_PROJECT ?? '';
 const CANDIDATE = process.env.RELEASE_QUALIFICATION_CANDIDATE_TAG ?? '';
 const CONTROL = process.env.RELEASE_QUALIFICATION_CONTROL_TAG ?? '';
@@ -31,13 +31,16 @@ if (!/^multi-[0-9a-f]{7}-amd64-r\d+$/.test(CANDIDATE)) throw new Error('RELEASE_
 if (CONTROL && !/^multi-[0-9a-f]{7}-amd64-r\d+$/.test(CONTROL)) throw new Error('RELEASE_QUALIFICATION_CONTROL_TAG');
 if (!MYSQL_IMAGE) throw new Error('RELEASE_QUALIFICATION_MYSQL_IMAGE');
 if (!/^10\.\d{1,3}\.\d{1,3}\.0\/24$/.test(SUBNET)) throw new Error('RELEASE_QUALIFICATION_ISOLATED_SUBNET');
+const DOCKER = resolveDockerContext();
+const CONTEXT = DOCKER.name;
 
 const NETWORK = `${PROJECT}_isolated`;
 const VOLUME = `${PROJECT}_proxy-sqlite`;
 const NAMES = { mysql: `${PROJECT}-mysql`, sqlite: `${PROJECT}-proxy-sqlite`, mysqlProxy: `${PROJECT}-proxy-mysql`,
   control: `${PROJECT}-control` };
 const LABEL = `ghcp.qualification=${PROJECT}`;
-const report = { project: PROJECT, candidate: CANDIDATE, control: CONTROL || null, assertions: [], evidence: {} };
+const report = { project: PROJECT, candidate: CANDIDATE, control: CONTROL || null, docker: DOCKER, assertions: [],
+  evidence: {} };
 const created = { containers: [], network: false, volume: false };
 
 function docker(args, { allowFail = false, timeout = 120_000 } = {}) {

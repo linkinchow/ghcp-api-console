@@ -18,9 +18,9 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { COMPOSE, loadState, PROJECT, ROOT } from './qualification-prepare.mjs';
+import { resolveDockerContext } from './docker-context.mjs';
 import * as lib from './qualification-multi-lib.mjs';
 
-const CONTEXT = 'desktop-linux';
 const DATABASE = 'ghcp_pool_mysql_test';
 const SSO_DEFAULT_PASSWORD = 'mysql-fixture-sso-only';
 const SSO_SESSION_SECRET = 'mysql-fixture-session-only';
@@ -40,6 +40,7 @@ const h = {
   mode: undefined, state: undefined, files: [], current: 'baseline', owned: false, commandIndex: 0,
   children: new Set(), smoke: undefined, db: undefined, report: undefined, step: undefined, helperIndex: 0,
   configs: {}, volumeNames: {}, secrets: {}, aborter: new AbortController(), activeEnd: 0, finalEnd: 0,
+  context: undefined,
 };
 
 function fixtureError(name) {
@@ -111,7 +112,7 @@ function execute(args, { phase = h.current, timeout = 120000, cleanup = false, o
     let size = 0;
     let timedOut = false;
     let finished = false;
-    const proc = spawn('docker', ['--context', CONTEXT, ...args], {
+    const proc = spawn('docker', ['--context', h.context, ...args], {
       cwd: ROOT,
       env: environment(phase),
       shell: false,
@@ -302,7 +303,7 @@ async function ensureObserver() {
   }
 }
 
-/** Connection-level failures of the loopback bridge path (Docker Desktop port forwarding), never SQL errors. */
+/** Connection-level failures of the loopback bridge path (the engine's port forwarding), never SQL errors. */
 const TRANSPORT_ERRORS = new Set(['ER_NET_READ_INTERRUPTED', 'ECONNRESET', 'ETIMEDOUT', 'ECONNREFUSED',
   'PROTOCOL_CONNECTION_LOST', 'ER_HANDSHAKE_ERROR']);
 
@@ -2051,6 +2052,9 @@ export async function runMultiQualification(mode, argv) {
   try {
     ensure(argv.length === 1, 'state_path_required');
     ensure(process.env.RELEASE_QUALIFICATION_CONFIRM === PROJECT, 'explicit_project_confirmation_required');
+    const docker = resolveDockerContext();
+    h.context = docker.name;
+    h.report.docker = docker;
     h.state = await loadState(resolve(argv[0]));
     ensure(h.state.mode === mode, 'state_mode_mismatch');
     h.report.baseline = h.state.baseline;

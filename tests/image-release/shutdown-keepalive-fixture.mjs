@@ -19,7 +19,7 @@ import http from 'node:http';
 import net from 'node:net';
 
 const mode = process.argv[2];
-// Monotonic: the Docker Desktop VM clock can be stepped while a run is in progress.
+// Monotonic: the engine VM's clock (Docker Desktop or WSL) can be stepped while a run is in progress.
 const now = () => performance.now();
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 /** Created in the client container by the orchestrator once the service logged that it started draining. */

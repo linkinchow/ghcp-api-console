@@ -20,13 +20,14 @@
 //
 // Inputs: RELEASE_QUALIFICATION_PROJECT (ghcp-release-qualification-<suffix>), RELEASE_QUALIFICATION_CANDIDATE_TAG,
 // RELEASE_QUALIFICATION_ISOLATED_SUBNET (unused 10.x.y.0/24), RELEASE_QUALIFICATION_CERTS_DIR (synthetic IdP
-// certificate directory for SSO), optional RELEASE_QUALIFICATION_CONTROL_TAG.
+// certificate directory for SSO), optional RELEASE_QUALIFICATION_CONTROL_TAG, optional
+// RELEASE_QUALIFICATION_DOCKER_CONTEXT (docker-context.mjs).
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resolveDockerContext } from './docker-context.mjs';
 
-const CONTEXT = 'desktop-linux';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const FIXTURE = join(HERE, 'shutdown-keepalive-fixture.mjs');
 const NODE_IMAGE = 'node:22-bookworm-slim@sha256:efd0ab5780c2d9ab1f0f869571a00d5edb17793bff4cce4a2792e3eb0ffc7562';
@@ -52,10 +53,12 @@ if (!/^10\.\d{1,3}\.\d{1,3}\.0\/24$/.test(SUBNET)) throw new Error('RELEASE_QUAL
 if (!existsSync(join(CERTS, 'idp-cert.pem')) || !existsSync(join(CERTS, 'idp-key.pem'))) {
   throw new Error('RELEASE_QUALIFICATION_CERTS_DIR');
 }
+const DOCKER = resolveDockerContext();
+const CONTEXT = DOCKER.name;
 
 const NETWORK = `${PROJECT}_isolated`;
 const LABEL = `ghcp.qualification=${PROJECT}`;
-const report = { project: PROJECT, candidate: CANDIDATE, control: CONTROL || null, subnet: SUBNET,
+const report = { project: PROJECT, candidate: CANDIDATE, control: CONTROL || null, subnet: SUBNET, docker: DOCKER,
   drainTimeoutMs: DRAIN_TIMEOUT_MS, wellBeforeMs: WELL_BEFORE_MS, assertions: [], runs: {}, images: {}, containers: [] };
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
@@ -186,7 +189,7 @@ async function runService(label, service) {
   if (!ready) return { service, error: 'client_not_ready', clientLogs: docker(['logs', client], { allowFail: true }) };
   const stopping = dockerAsync(['stop', '-t', '60', target]);
   // Wait for the service's own drain log line, then tell the client: B is in flight and C is streaming at that
-  // moment by construction, however slowly Docker Desktop delivers the signal.
+  // moment by construction, however slowly the engine delivers the signal.
   let drainLine = null;
   const drainBy = Date.now() + 60_000;
   while (!drainLine && Date.now() < drainBy) {
@@ -204,7 +207,7 @@ async function runService(label, service) {
   const logs = docker(['logs', target], { allowFail: true });
   const text = `${logs.stdout}\n${logs.stderr}`;
   const result = lines.find((line) => line.phase === 'result') ?? null;
-  // Docker's log timestamp and the client's wall clock come from the same Docker Desktop VM.
+  // Docker's log timestamp and the client's wall clock come from the same Linux VM (Docker Desktop's or WSL's).
   const millis = (iso) => (iso ? Date.parse(iso.replace(/(\.\d{3})\d+/, '$1')) : NaN);
   const drainLogAt = drainLine ? drainLine.split(' ', 1)[0] : null;
   const aFinAfterDrainLogMs = result?.a.finWall && drainLogAt ? millis(result.a.finWall) - millis(drainLogAt) : null;
@@ -272,7 +275,7 @@ function assertControl(r) {
     check(res.c.terminal && res.c.reuse?.served === true, `control_${s}_stream_connection_left_open_and_reused`,
       { reuse: res.c.reuse, finAt: res.c.finAt });
   }
-  // Host-side duration: the Docker Desktop VM's monotonic clock can run a few percent fast, so allow 5 s.
+  // Host-side duration: the engine VM's monotonic clock (Docker Desktop or WSL) can run a few percent fast: allow 5 s.
   check(r.log.forcedClose && r.stop.ms >= DRAIN_TIMEOUT_MS - 5000, `control_${s}_forced_close_at_drain_timeout`,
     { stopMs: r.stop.ms, exitCode: r.exitCode, forcedCloseLines: r.log.forcedCloseLines });
 }
