@@ -11,7 +11,8 @@
 // Inputs come from this process's environment (never from .env): RELEASE_QUALIFICATION_CANDIDATE_TAG,
 // RELEASE_QUALIFICATION_CERTS_DIR, RELEASE_QUALIFICATION_MYSQL_IMAGE, RELEASE_QUALIFICATION_ISOLATED_SUBNET,
 // RELEASE_QUALIFICATION_INGRESS_SUBNET (MySQL mode), RELEASE_QUALIFICATION_SQLITE_SUBNET (SQLite mode), and optional
-// RELEASE_QUALIFICATION_BASELINE_TAG, RELEASE_QUALIFICATION_BUDGET_MINUTES, RELEASE_QUALIFICATION_PROJECT_PREFIX.
+// RELEASE_QUALIFICATION_BASELINE_TAG, RELEASE_QUALIFICATION_BUDGET_MINUTES, RELEASE_QUALIFICATION_PROJECT_PREFIX,
+// RELEASE_QUALIFICATION_DOCKER_CONTEXT (passed to the runner). DOCKER_HOST or DOCKER_CONTEXT: refuses to start.
 // Each run gets a fresh project name; subnets must be unused and may be given per run in the POST body.
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -19,6 +20,7 @@ import { appendFile, readFile, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { dockerContextName } from './docker-context.mjs';
 import { isFreshMode, isSqliteMode, MULTI_MODES, PROJECT_PATTERN, SUBNET_PATTERN } from './qualification-multi-lib.mjs';
 
 const PORT = 18821;
@@ -200,6 +202,8 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+// Fail at start rather than have each run refuse later (the runner validates the context's endpoint itself).
+dockerContextName(process.env);
 server.listen(PORT, '127.0.0.1', () => console.log(`MULTI_QUALIFICATION_CONTROLLER http://127.0.0.1:${PORT}`));
 for (const signal of ['SIGINT', 'SIGTERM']) {
   process.once(signal, () => {

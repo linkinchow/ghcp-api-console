@@ -1,6 +1,6 @@
 # 发布镜像资格验证
 
-验证 `deploy/images/Dockerfile.release` 构建出的四个镜像能否发布。只使用合成数据、mock 外部服务和本地 MySQL 容器；不连接真实 GitHub、Copilot、SSO，不推送镜像。Docker Desktop 上只验证功能，不评估性能。
+验证 `deploy/images/Dockerfile.release` 构建出的四个镜像能否发布。只使用合成数据、mock 外部服务和本地 MySQL 容器；不连接真实 GitHub、Copilot、SSO，不推送镜像。在本机 Docker（WSL 里的 Docker Engine 或 Docker Desktop）上只验证功能，不评估性能。
 
 ## 文件
 
@@ -12,6 +12,7 @@
 | `qualification-prepare.mjs` | 新建一次运行目录（`.claude/release-qualification-run-<uuid>/`）：复制并适配 `tests/docker-user-pool` 的 smoke 与 mock、写入合成证书和 MySQL 初始化脚本；多企业模式下另外生成 Compose 文件、registry 与合成 secret 文件。 |
 | `qualification-run.mjs` | 执行资格验证。默认模式：基线镜像 → 候选镜像 → 基线镜像（同一数据卷原地升级再回滚）；`RELEASE_QUALIFICATION_MODE=candidate-fresh`：候选镜像全新库；`multi-upgrade` / `multi-upgrade-sqlite`：多企业原地升级；`multi-fresh` / `multi-fresh-dba` / `multi-fresh-sqlite`：多企业镜像的全新单企业部署（见下文，都委托给 `qualification-multi-run.mjs`）。 |
 | `qualification-verify-runtime.mjs` | 在每个运行中的容器里执行：Tini/npm/工作目录、依赖版本与行为、better-sqlite3、Login 内 Chromium、持久化数据摘要（SSO、Login 表按列哈希）等。第三个参数 `scoped` 用于多企业镜像（管理 API 走 `/api/enterprises/default/...`，并断言无作用域路径返回 400）；可选第四个参数是 SSO 用户数（默认 3）。内部 token 取容器自己的 `INTERNAL_API_TOKEN`，所以 MySQL 与 SQLite 两套合成环境都能用。 |
+| `docker-context.mjs`、`docker-context.test.mjs` | 所有脚本共用的 Docker context 选择与本机校验（见下文“Docker context”）；`node --test` 不需要 Docker。 |
 | `qualification-dependency.mjs` | 基线与候选的依赖补丁行为对照（独立、离线容器内执行）。 |
 | `qualification-multi-lib.mjs` | 多企业资格验证的纯函数：步骤计划与断言清单、registry、Compose 生成、隔离规则、cookie 签名、表对比等。没有 Docker/网络访问。 |
 | `qualification-multi-lib.test.mjs` | 上述纯函数的 `node --test`；若 `src/packages/shared/dist` 已构建，还会用产品自己的 `loadRegistry` 校验 step 4 的 registry（无 env 冲突、无 blocker、`default` 身份指纹不变）。 |
@@ -25,6 +26,20 @@
 | `shutdown-keepalive-check.mjs`、`shutdown-keepalive-fixture.mjs` | 独立检查：四个镜像在 `docker stop`（SIGTERM）时如何对待 keep-alive 连接（共享的 `src/packages/shared/src/shutdown.ts`），见下文“停止时的长连接检查”。 |
 
 `tests/docker-user-pool/mock-services.mjs` 按 `Host` 分发租户（设计 §9.5）：原有 `local-test`（github.com 形态）租户行为不变；`MOCK_GHE_TENANTS` 增加 GHE.com 租户（`contoso.ghe.com` 网页与设备流、`api.contoso.ghe.com` 的 SCIM/席位/`/user`、`copilot-api.contoso.ghe.com` 的 models/推理），每个租户独立的用户、席位、token、任务和计数，别的租户的凭据一律 401。GHE.com 句柄无后缀且不超过 30 字符；数字用户 ID 在每个租户都从 1001 开始（故意重复，覆盖 §6 的缓存键要求）。fake Login 同时支持 `/api/tasks`（单企业）和 `/api/enterprises/:id/tasks`（带作用域的回调 `/internal/enterprises/:id/...`）。设置 `MOCK_LOGIN_READINESS_URL=http://login:7003` 时，Proxy 经 `LOGIN_BASE_URL`（即 mock）读取的 `GET /internal/enterprises` 转发给真实 Login。`mysql-bridge.mjs` 的 mock 模式转发时保留原始 `Host`。`mock-services.tenants.test.mjs` 在本机子进程中验证这些行为（不需要 Docker）。
+
+## Docker context
+
+`qualification-run.mjs`（所有模式）、`idle-target-cap-check.mjs`、`shutdown-keepalive-check.mjs` 的每条 Docker 命令都显式带 `--context <名称>`：
+
+- 名称取自 `RELEASE_QUALIFICATION_DOCKER_CONTEXT`，默认 `default`（与 `tests/enterprise-phase5`、`tests/enterprise-phase7` 相同）。在 Linux/WSL 上 `default` 就是本机 Docker Engine（`unix:///var/run/docker.sock`）；在 Windows 上是 `npipe:////./pipe/docker_engine`，Docker Desktop 运行时也由它提供。
+- 只接受本机引擎：调用方环境里设置了 `DOCKER_HOST` 或 `DOCKER_CONTEXT` 时直接拒绝运行（`remote_docker_refused`）；所选 context 的端点（`docker context inspect`）在 Linux/WSL 上必须是 `unix:///…`、在 Windows 上必须是 `npipe:////./pipe/…`，`tcp://`、`ssh://` 等一律拒绝（因此 WSL 里 Docker Desktop 留下的 `desktop-linux` 也会被拒绝）。失败代码 `remote_docker_refused`、`docker_context_invalid`、`docker_context_unavailable` 写入报告的 `failure`。`multi-controller.mjs` 启动时做同样的环境检查。
+- 报告记录实际使用的 context 与端点（`docker: { name, endpoint }`）。
+
+与旧版本的差异（仍在用 Docker Desktop 的人请注意）：
+
+- 以前写死 `desktop-linux`。现在默认 `default`；在 Windows 上 Docker Desktop 以 Linux 容器模式运行时，两者是同一个引擎（Windows 容器模式下 `default` 指向 Windows 引擎，镜像平台检查会失败）。要和以前完全一样，设 `RELEASE_QUALIFICATION_DOCKER_CONTEXT=desktop-linux`。
+- 以前会悄悄清除继承的 `DOCKER_HOST`、`DOCKER_CONTEXT`；现在会拒绝运行，先 `unset` 它们，改用 `RELEASE_QUALIFICATION_DOCKER_CONTEXT`。
+- Docker 只装在 WSL 里时（例如 Docker Desktop 已停用），在 WSL 里用 WSL 的 `node` 运行这些脚本（包括控制器），不需要再临时创建指向 `unix:///var/run/docker.sock` 的 `desktop-linux` context。
 
 ## 运行（单企业 single-slug）
 
@@ -161,9 +176,9 @@ preflight（4）→ fresh-start（健康、`releaseLine`、Proxy 01–05 / SSO 0
 
 验证共享的优雅停止在镜像里的实际行为（r3 修复的问题，背景见 `deploy/kubernetes/README.md` 第 10.1 节）。一个 internal 网络（显式子网）上运行候选的四个服务（SQLite 直连，环境与 `compose.yaml` 相同、凭据为合成值）、一个 mock（`shutdown-keepalive-fixture.mjs mock`：慢的 `/v1/messages` JSON；SSE 与 CSV 导出一直持续，直到客户端在 SIGTERM 之后调用 `/release`，再过 2 秒结束）和每个服务一个客户端容器（`shutdown-keepalive-fixture.mjs client`，原始 HTTP/1.1 套接字，能看到每个连接上的响应头、FIN 与 RST）。不发布端口，不构建、不拉取镜像，不访问任何外部地址。
 
-对每个服务，客户端先建立：A 一个空闲的 keep-alive 连接（约每秒发一个很短的请求，使它不会先触发服务的 5 秒 keep-alive 超时）；B 一个正在进行中的请求（JSON 请求体只上传了一半，响应头尚未发出：Proxy 为 `/v1/messages`，SSO 为作用域的建用户，Login 为取消不存在的任务（404），Console 为错误密码登录（401））；C 一个响应头已发出的流（Proxy 为 SSE，Console 为经 Console 转发的 CSV 导出；SSO、Login 没有流式接口，只检查 A、B）。然后执行 `docker stop -t 60`；编排脚本看到服务日志里的 `SIGTERM received, draining` 后在客户端容器里建一个标记文件，客户端随即新建连接 D、调用 mock 的 `/release`、补完 B 的请求体、等 C 结束。因此无论 Docker Desktop 多慢送达信号，SIGTERM 时 B 一定在进行中、C 一定在传输中。
+对每个服务，客户端先建立：A 一个空闲的 keep-alive 连接（约每秒发一个很短的请求，使它不会先触发服务的 5 秒 keep-alive 超时）；B 一个正在进行中的请求（JSON 请求体只上传了一半，响应头尚未发出：Proxy 为 `/v1/messages`，SSO 为作用域的建用户，Login 为取消不存在的任务（404），Console 为错误密码登录（401））；C 一个响应头已发出的流（Proxy 为 SSE，Console 为经 Console 转发的 CSV 导出；SSO、Login 没有流式接口，只检查 A、B）。然后执行 `docker stop -t 60`；编排脚本看到服务日志里的 `SIGTERM received, draining` 后在客户端容器里建一个标记文件，客户端随即新建连接 D、调用 mock 的 `/release`、补完 B 的请求体、等 C 结束。因此无论 Docker 引擎多慢送达信号，SIGTERM 时 B 一定在进行中、C 一定在传输中。
 
-候选必须满足（每个服务分别断言）：A 立即被关闭（FIN 时间与服务日志中 draining 行的时间差在 -200 ms 到 1 秒之间，两者都取自 Docker Desktop VM 的时钟）；D 被拒绝（`ECONNREFUSED`）；B 的响应状态正确且带 `Connection: close`，响应结束后 1 秒内收到 FIN；C 在 SIGTERM 前已收到响应头、完整结束（SSE 的 `message_stop` / CSV 末行）且结束后 1 秒内收到 FIN；容器退出码 0、`docker stop` 用时小于 15 秒（排空时限 `SHUTDOWN_TIMEOUT_MS` 默认 25 秒），日志有 `shutdown complete`、没有 `closing their connections`。
+候选必须满足（每个服务分别断言）：A 立即被关闭（FIN 时间与服务日志中 draining 行的时间差在 -200 ms 到 1 秒之间，两者都取自运行引擎的同一个 Linux VM 的时钟：Docker Desktop 的 VM 或 WSL）；D 被拒绝（`ECONNREFUSED`）；B 的响应状态正确且带 `Connection: close`，响应结束后 1 秒内收到 FIN；C 在 SIGTERM 前已收到响应头、完整结束（SSE 的 `message_stop` / CSV 末行）且结束后 1 秒内收到 FIN；容器退出码 0、`docker stop` 用时小于 15 秒（排空时限 `SHUTDOWN_TIMEOUT_MS` 默认 25 秒），日志有 `shutdown complete`、没有 `closing their connections`。
 
 可选对照 `RELEASE_QUALIFICATION_CONTROL_TAG`（例如 `multi-4922a4a-amd64-r2`）必须表现出旧行为：B 的响应不带 `Connection: close`，连接保持打开并能在 SIGTERM 之后继续复用；C 结束后连接也能复用；直到 25 秒排空时限才以 `closing their connections` 强制关闭。这证明检查本身有区分能力。
 
@@ -197,7 +212,8 @@ node tests/image-release/shutdown-keepalive-check.mjs > report.json
         "RELEASE_QUALIFICATION_MYSQL_IMAGE": "mysql:8.4@sha256:<digest>",
         "RELEASE_QUALIFICATION_ISOLATED_SUBNET": "10.244.x.0/24",
         "RELEASE_QUALIFICATION_INGRESS_SUBNET": "10.244.y.0/24",
-        "RELEASE_QUALIFICATION_SQLITE_SUBNET": "10.244.z.0/24"
+        "RELEASE_QUALIFICATION_SQLITE_SUBNET": "10.244.z.0/24",
+        "RELEASE_QUALIFICATION_DOCKER_CONTEXT": "default"
       }
     }
   ]
@@ -214,5 +230,6 @@ node tests/image-release/shutdown-keepalive-check.mjs > report.json
 
 - 只启动、停止（step7 中 `kill` 一个本项目的 proxy 容器）本项目的容器；从不执行 `down`、`rm`、`prune` 或删除卷，失败时保留现场供排查。helper 容器与备份卷以 `<project>` 为前缀、带 `ghcp.qualification=<project>` 标签，执行完保持停止状态。
 - 应用容器只连接 internal 网络；只有 bridge 绑定 `127.0.0.1` 端口；helper 容器 `--network none`。
-- 不读取 `.env`，清除继承的 `COMPOSE_*`、`DOCKER_HOST`、`MYSQL_URL` 以及所有“按企业”变量；所有凭据均为合成值；报告中不写 token、密码、cookie 值。
+- 只用本机 Docker 引擎：设置了 `DOCKER_HOST` 或 `DOCKER_CONTEXT` 时拒绝运行，所选 context 的端点必须是本机 unix socket 或 named pipe（见“Docker context”）。
+- 不读取 `.env`，清除继承的 `COMPOSE_*`、`MYSQL_URL` 以及所有“按企业”变量；所有凭据均为合成值；报告中不写 token、密码、cookie 值。
 - 不构建、不拉取镜像；只用本地已有的 r4、候选、mysql、node 镜像。

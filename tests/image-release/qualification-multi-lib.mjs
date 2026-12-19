@@ -933,7 +933,7 @@ export function planCoverage(plan, results) {
   return { missing, unplanned, complete: missing.length === 0 };
 }
 
-/** Bounded run time (minutes) for the multi modes; Docker Desktop under load is slow. */
+/** Bounded run time (minutes) for the multi modes; a busy local engine (Docker Desktop or WSL) is slow. */
 export function runBudget(mode, raw) {
   const fallback = { 'multi-upgrade': 50, 'multi-fresh': 30, 'multi-fresh-dba': 30 }[mode] ?? 20;
   const minutes = raw === undefined || raw === '' ? fallback : Number(raw);
